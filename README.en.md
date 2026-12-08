@@ -253,7 +253,7 @@ Transitive dependencies (provider SDKs, WebSocket/logging libraries, etc.) are c
 3. **Upstream changes**: upstream may change features, APIs or licensing at any time. This project will try to keep up but is not responsible for incompatibilities or licensing changes caused by upstream; refer to the upstream announcements.
 4. **Component integrity**: upstream binaries come from official release channels and are not modified. If you replace or modify them yourself, you are responsible for any malfunction or compliance issue.
 5. **Omissions and corrections**: upstream dependencies are complex; some transitive dependency license information or links may be incomplete or inaccurate. If you spot a missing project, a wrong license or a broken link, please tell us via the feedback channels in section 4 and we will correct it.
-6. **Source availability**: the packaging scripts and configuration are released under Apache License 2.0 and published in this repository (organized as `opencode_all_<version>` directories) as versions are released; refer to the actual repository contents.
+6. **Source availability**: the packaging scripts and configuration are released under Apache License 2.0 and published in this repository as the current version directory (`opencode_all_<version>`). Only the latest source is kept: when a new version is published, the previous version directory is removed. For older versions, refer to the corresponding release notes.
 
 ---
 
