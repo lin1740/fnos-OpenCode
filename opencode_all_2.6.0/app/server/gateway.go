@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -446,8 +447,12 @@ func newProxy() *httputil.ReverseProxy {
 	rp.Director = func(req *http.Request) {
 		origDir(req)
 		req.Header.Set("Accept-Encoding", "identity")
-		if pw, ok := servePass.Load().(string); ok && pw != "" {
-			req.SetBasicAuth("opencode", pw)
+		// 2.6.0 起前端会带自己的 Authorization（配对后是 Bearer <token>），
+		// 不能再无条件用网关的 Basic 口令覆盖，否则令牌永远校验不过、界面退回「连接到服务器」。
+		if req.Header.Get("Authorization") == "" {
+			if pw, ok := servePass.Load().(string); ok && pw != "" {
+				req.SetBasicAuth("opencode", pw)
+			}
 		}
 	}
 	// 上游（opencode serve）尚未就绪时等待重试，避免应用刚启动时首次访问出现 502。
@@ -488,6 +493,13 @@ func newProxy() *httputil.ReverseProxy {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(MAX_HTML_BUF)))
 			resp.Body.Close()
 			logf("page: proto=%s ua=%s accept=%s", reqProto(resp.Request), shortUA(resp.Request.Header.Get("User-Agent")), resp.Request.Header.Get("Accept"))
+			// 2.6.0 起前端是 Rune/WASM 客户端，首屏要求「连接到服务器」（配对链接或密码），
+			// 不再像 2.5.x 那样自动用页面鉴权。这里服务端先拿一枚配对令牌，由补丁写进地址栏
+			// 的 #token= 供前端启动时消费（与官方 `opencode pair` 生成的链接等价）。
+			// 2.6.0 官方流程（packages/server/src/handlers/server.ts）：
+			//   POST /api/pair（基本认证）→ 取 code；GET /auth/connect/<code>（Accept: application/json）
+			//   → 返回会话 token，前端把它当 Basic 密码用。这里由网关代取并注入页面。
+			gwToken.Store(gwPairToken())
 			out := injectShim(body)
 			resp.Body = io.NopCloser(bytes.NewReader(out))
 			resp.ContentLength = int64(len(out))
@@ -1318,6 +1330,24 @@ func startTCP(rp *httputil.ReverseProxy) {
 			if c, err := r.Cookie("oc_token"); err == nil && c.Value == tok {
 				ok = true
 			}
+			// 2.6.0 前端（Rune/WASM）所有 API 请求都带 credentials:'omit'，cookie 不会随请求发送；
+			// 它改用 Authorization: Basic opencode:<会话令牌/密码>。这里放行与自身令牌等价的 Basic，
+			// 否则直连端口下 API 会被拦成 HTML 验证页，应用判成「登录已失效」。
+			if !ok {
+				if a := r.Header.Get("Authorization"); strings.HasPrefix(a, "Basic ") {
+					if b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(a[6:])); err == nil {
+						raw := string(b)
+						if i := strings.Index(raw, ":"); i >= 0 {
+							pw := raw[i+1:]
+							tv, _ := gwToken.Load().(string)
+							sv, _ := servePass.Load().(string)
+							if pw != "" && (pw == tok || (tv != "" && pw == tv) || (sv != "" && pw == sv)) {
+								ok = true
+							}
+						}
+					}
+				}
+			}
 			if !ok {
 				loginPage(w)
 				return
@@ -1395,4 +1425,69 @@ func workDir() string {
 		return p
 	}
 	return VAR_DIR
+}
+
+// ---- 2.6.0 配对令牌（服务端代取，浏览器端不接触 serve 密码） ----
+var pairTok struct {
+	sync.Mutex
+	val string
+	at  time.Time
+}
+
+var pairRe = regexp.MustCompile(`http://127\.0\.0\.1:[0-9]+/auth/connect/[A-Za-z0-9_-]+`)
+
+// gwPairToken 返回一枚可用的配对会话令牌：执行 `opencode pair` 拿到一次性链接，
+// 再由网关自己访问该链接换取 token。缓存 10 分钟，避免每次页面加载都起一次 pair 服务。
+func gwPairToken() string {
+	pairTok.Lock()
+	defer pairTok.Unlock()
+	if pairTok.val != "" && time.Since(pairTok.at) < 10*time.Minute {
+		return pairTok.val
+	}
+	pw, _ := servePass.Load().(string)
+	if pw == "" {
+		logf("pair: serve 密码尚未捕获，跳过")
+		return pairTok.val
+	}
+	cl := &http.Client{Timeout: 10 * time.Second}
+	base := "http://" + UP_ADDR
+	// 1) POST /api/pair
+	rq, _ := http.NewRequest("POST", base+"/api/pair", strings.NewReader("{}"))
+	rq.Header.Set("Content-Type", "application/json")
+	rq.SetBasicAuth("opencode", pw)
+	rs, err := cl.Do(rq)
+	if err != nil {
+		logf("pair: /api/pair 失败: %v", err)
+		return pairTok.val
+	}
+	var pr struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(io.LimitReader(rs.Body, 4096)).Decode(&pr)
+	rs.Body.Close()
+	if rs.StatusCode != 200 || pr.Code == "" {
+		logf("pair: /api/pair -> %d code=%q", rs.StatusCode, pr.Code)
+		return pairTok.val
+	}
+	// 2) GET /auth/connect/<code>（Accept: application/json 才返回 token）
+	rq2, _ := http.NewRequest("GET", base+"/auth/connect/"+url.PathEscape(pr.Code), nil)
+	rq2.Header.Set("Accept", "application/json")
+	rs2, err := cl.Do(rq2)
+	if err != nil {
+		logf("pair: /auth/connect 失败: %v", err)
+		return pairTok.val
+	}
+	var tr struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(io.LimitReader(rs2.Body, 4096)).Decode(&tr)
+	rs2.Body.Close()
+	if rs2.StatusCode != 200 || tr.Token == "" {
+		logf("pair: /auth/connect -> %d", rs2.StatusCode)
+		return pairTok.val
+	}
+	pairTok.val = tr.Token
+	pairTok.at = time.Now()
+	logf("pair: 已获取会话令牌（长度 %d）", len(tr.Token))
+	return tr.Token
 }

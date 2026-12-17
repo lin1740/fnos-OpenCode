@@ -1,5 +1,7 @@
 package main
 
+import "sync/atomic"
+
 // 浏览器补丁：把"不理解 /app/opencode 前缀"的 Web 应用适配到飞牛门户路径下。
 // 覆盖 fetch / XHR / WebSocket / Worker / EventSource 的路径改写。
 // 注意：本常量必须是**语法正确**的 JS（用 node --check 校验过），否则整个补丁不会执行。
@@ -169,7 +171,72 @@ const RUNTIME_SHIM = `(function(){
     if(P0.indexOf(PB)!==0 && _bh.indexOf(PB)<0)return;
     // SPA 路由按 location.pathname 匹配根路由，这里在应用脚本运行前把地址伪装成 "/"
     // （真实请求路径仍由下方 fetch/XHR 补丁补回前缀，<base href> 保证相对路径正确）
-    try{ history.replaceState(null,"","/"); }catch(e){}
+    try{
+      var _rune=!document.querySelector('meta[name="x-gw-rune"]'); // true = 非 Rune（2.5.x 及更早）
+      if(_rune) history.replaceState(null,"","/");
+      else if(window.__gwApi)window.__gwApi.rune=1;
+    }catch(e){}
+    // 2.6.0 Rune/WASM 客户端：读地址栏 #token= / ?auth_token= 完成配对。
+    // 刚才 replaceState 会把原参数清掉，这里把网关预取的令牌补回 hash，前端启动时消费。
+    try{
+      var _tk="";
+      try{
+        var _m=document.querySelector('meta[name="x-gw-token"]');
+        if(_m)_tk=_m.getAttribute("content")||"";
+      }catch(e){}
+      if(!_tk)_tk=window.__GW_TOKEN||"";
+      if(_tk && location.hash.indexOf("token=")<0){
+        location.hash="token="+encodeURIComponent(_tk);
+        if(window.__gwApi)window.__gwApi.paired=1;
+      }
+    }catch(e){}
+    // 2.6.0 Rune：WASM 启动时用 window.opencodeStarted 里已落定的 /api/info（auth 匹配、2xx）
+    // 判定"服务器已确认"（has_verified_info → REACHED），否则认为没连上、停在「连接到服务器」。
+    // boot.js 只预取 /api/project、/api/session…、/api/session/active，没有 /api/info，
+    // 这里补一条同结构的预取条目（等 boot 给 window.opencodeStarted 赋值时塞进去）。
+    try{
+      if(_tk && document.querySelector('meta[name="x-gw-rune"]')){
+        (function(){
+          var _base=location.origin+location.pathname.replace(/\/+$/,"");
+          var _iu=_base+"/api/info";
+          var _auth="Basic "+btoa("opencode:"+_tk);
+          // 服务器登记：2.6.0 网页版在没有「已配置服务器」时会强制显示「连接到服务器」。
+          // 注册表存在 localStorage['opencode.global.dat:server'] = {list:[{type:'http',http:{url,username,password}}]}，
+          // 这里把我们这台（当前页面所在 base + 会话令牌）登记进去，应用才跳过连接界面进主界面。
+          try{
+            var _k="opencode.global.dat:server";
+            var _v=null;
+            try{ _v=JSON.parse(localStorage.getItem(_k)||"null"); }catch(e3){ _v=null; }
+            if(!_v||typeof _v!=="object")_v={list:[]};
+            if(!Array.isArray(_v.list))_v.list=[];
+            var _hit=false;
+            for(var _i=0;_i<_v.list.length;_i++){
+              var _it=_v.list[_i];
+              if(_it&&_it.http&&typeof _it.http.url==="string"&&_it.http.url.replace(/\/+$/,"")===_base){
+                _it.http.username="opencode"; _it.http.password=_tk; _hit=true;
+              }
+            }
+            if(!_hit)_v.list.push({type:"http",http:{url:_base,username:"opencode",password:_tk}});
+            localStorage.setItem(_k,JSON.stringify(_v));
+          }catch(e3){}
+          var _ctrl=new AbortController();
+          var _e={auth:_auth,controller:_ctrl,promise:null,done:undefined};
+          _e.promise=fetch(_iu,{headers:{Authorization:_auth},credentials:"omit",cache:"no-store",redirect:"manual",signal:_ctrl.signal}).then(function(r){
+            return r.arrayBuffer().then(function(ab){
+              _e.done={status:r.status,headers:Array.prototype.slice.call(r.headers),body:new Uint8Array(ab),type:r.type||"default",redirected:!!r.redirected,exceeded:false,limit:64<<20,length:ab.byteLength};
+              return _e.done;
+            });
+          });
+          _e.promise.catch(function(){});
+          var _os=undefined;
+          try{
+            Object.defineProperty(window,"opencodeStarted",{configurable:true,
+              set:function(m){ _os=m; try{ if(m&&m.set){ m.set(_iu,_e); _e.promise.then(function(){ try{ m.set(_iu,_e); }catch(e2){} },function(){}); } }catch(e2){} },
+              get:function(){ return _os; }});
+          }catch(e2){}
+        })();
+      }
+    }catch(e){}
     function fix(u){
       try{
         if(u&&typeof u==="object"&&typeof u.href==="string"){u=u.href;}
@@ -604,6 +671,17 @@ func ShimScript() string { return RUNTIME_SHIM }
 // 需要补前缀的绝对路径白名单（对齐 androidemu 的 STR_PATHS 思路）
 var STR_PATHS = []string{"/assets/", "/api/", "/favicon", "/apple-touch-icon", "/site.webmanifest", "/global/", "/session", "/project", "/config", "/provider", "/find/", "/file", "/pty", "/mcp", "/experimental/", "/skill", "/shell", "/question/", "/permission/", "/integration/", "/model", "/location", "/reference", "/agent", "/command", "/path"}
 
+// gwToken 由 gateway.go 在页面入口前写入（2.6.0 配对令牌）
+var gwToken atomic.Value // string
+
+func tokenTag() []byte {
+	if v, ok := gwToken.Load().(string); ok && v != "" {
+		// 2.6.0 页面带 CSP（script-src 'self'），内联脚本会被拦；改放 <meta>，由同源 shim 读取
+		return []byte(`<meta name="x-gw-token" content="` + v + `">`)
+	}
+	return nil
+}
+
 func injectShim(body []byte) []byte {
 	body = rewriteAbsPaths(body, []byte(`="/`), []byte(`="`+PREFIX+`/`))
 	body = rewriteAbsPaths(body, []byte(`url(/`), []byte(`url(`+PREFIX+`/`))
@@ -614,11 +692,23 @@ func injectShim(body []byte) []byte {
 	// 固定标题栏：钉在顶部 + 禁页面级滚动（应用为全高布局，视图切换时不再整体上跳）
 	// 顶部留白：应用自绘标题栏贴到窗口边角太挤，加 8px 内边距（border-box 防溢出）
 	css := []byte(`<style>#root{padding-top:8px!important;box-sizing:border-box!important}[role="dialog"],[data-slot*="dialog"],[data-component*="dialog"],[data-component*="popover"],[data-slot*="popover"],[data-component*="menu"],[data-slot*="menu"]{max-height:92vh!important;overflow-y:auto!important}</style>`)
-	tag := []byte(`<base href="` + PREFIX + `/">` + string(css) + `<script src="` + PREFIX + `/__gw_shim.js"></script>`)
+	tt := tokenTag()
+	if bytesContains(body, "app_bg.wasm") || bytesContains(body, "boot.js") {
+		// 2.6.0 Rune 页面：用 new URL('./', location.href) 推导服务根，必须保留原路径
+		tt = append(tt, []byte(`<meta name="x-gw-rune" content="1">`)...)
+	}
+	tag := make([]byte, 0, len(tt)+128)
+	tag = append(tag, tt...)
+	tag = append(tag, []byte(`<base href="`+PREFIX+`/">`+string(css)+`<script src="`+PREFIX+`/__gw_shim.js"></script>`)...)
 	for _, marker := range [][]byte{[]byte("<head>"), []byte("<head "), []byte("<html>"), []byte("<html ")} {
 		idx := indexOfCI(body, marker)
 		if idx >= 0 {
 			pos := idx + len(marker)
+			// 2.6.0 起首页没有 <head>（Rune/WASM 应用）：退回匹配 <html lang=...> 时
+			// 必须插到标签闭合的 > 之后，否则注入内容会变成 <html> 的属性，页面结构被破坏。
+			if k := indexOfBytes(body[pos:], []byte(">")); k >= 0 {
+				pos = pos + k + 1
+			}
 			out := make([]byte, 0, len(body)+len(tag))
 			out = append(out, body[:pos]...)
 			out = append(out, tag...)
@@ -652,6 +742,8 @@ func rewriteAbsPaths(body, from, to []byte) []byte {
 		i = k
 	}
 }
+
+func bytesContains(h []byte, sub string) bool { return indexOfBytes(h, []byte(sub)) >= 0 }
 
 func indexOfBytes(h, n []byte) int {
 	if len(n) == 0 || len(h) < len(n) {
