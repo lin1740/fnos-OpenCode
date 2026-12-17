@@ -239,6 +239,14 @@ const RUNTIME_SHIM = `(function(){
             };
             if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",_mk);else _mk();
           }catch(e4){}
+          // 手机 WebView 首屏慢：boot.js 在 hasJspi && userAgentData && deviceMemory>=4 && cores>=4 时会起
+          // 最多 3 个 warm worker 再各拉一份 27MB wasm 编译，弱网/小内存机上反而拖慢到几十秒。
+          // 手机 UA 下把 deviceMemory 报成 2，关掉预热 worker（首屏只拉一份 wasm）。
+          try{
+            if(/harmonyos|openharmony|arkweb|android|iphone|ipad|mobile/i.test(navigator.userAgent||"")){
+              Object.defineProperty(navigator,"deviceMemory",{get:function(){return 2;},configurable:true});
+            }
+          }catch(e5){}
           var _ctrl=new AbortController();
           var _e={auth:_auth,controller:_ctrl,promise:null,done:undefined};
           _e.promise=fetch(_iu,{headers:{Authorization:_auth},credentials:"omit",cache:"no-store",redirect:"manual",signal:_ctrl.signal}).then(function(r){
