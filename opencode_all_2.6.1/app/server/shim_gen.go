@@ -384,10 +384,22 @@ const RUNTIME_SHIM = `(function(){
             if(_m){var _k=_m[1];window.__gwApi[_k]=(window.__gwApi[_k]||0)+1;}
           }catch(e){}
           if(_eu&&isEventUrl(_eu)){ var _ss=sseSubscribe(_eu); if(_ss)return _ss; }
-          if(typeof input==="string"){return maybeStale(_eu,_f.call(this,fix(input),init));}
+          // 门户(fnOS 统一网关)靠 cookie 认人；2.6.0 前端(Rune/WASM)的请求带 credentials:"omit"，
+          // 浏览器不带 cookie → fnOS 网关认不出会话 → API 被拦/跳登录页 → 应用判 Unreachable/Auth。
+          // 这里对同源请求把 credentials 强制回 "include"（等价于 2.5.x 的默认行为）。
+          if(typeof input==="string"){
+            var _i2=init;
+            if(!_i2||typeof _i2!=="object")_i2={credentials:"include"};
+            else if(_i2.credentials&&_i2.credentials!=="include"){_i2={};for(var _k in init){_i2[_k]=init[_k];}_i2.credentials="include";}
+            return maybeStale(_eu,_f.call(this,fix(input),_i2));
+          }
           if(input&&input.url){
             var nu=fix(input.url);
-            if(nu===input.url)return _f.call(this,input,init);
+            if(nu===input.url){
+              var _r2=input;
+              try{ if(input.credentials!=="include"){ _r2=new window.Request(input,{credentials:"include"}); } }catch(e){}
+              return _f.call(this,_r2,init);
+            }
             // Firefox 里 new Request(url, 旧Request) 会丢掉 POST body（cl=0），
             // Chromium 不会。这里把 body 读成文本，再用普通 fetch 发出：
             // URL 前缀照样补，请求体由浏览器重新序列化，避开浏览器差异。
@@ -401,7 +413,7 @@ const RUNTIME_SHIM = `(function(){
             return p.then(function(txt){
               var opt={
                 method:req.method, headers:req.headers,
-                mode:req.mode, credentials:req.credentials,
+                mode:req.mode, credentials:"include",
                 cache:req.cache, redirect:req.redirect,
                 referrer:req.referrer, integrity:req.integrity,
                 keepalive:req.keepalive, signal:req.signal
