@@ -562,10 +562,13 @@ func newProxy() *httputil.ReverseProxy {
 			resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
 			resp.Header.Del("Content-Encoding")
 			resp.Header.Del("ETag")
-			// 改写后的内容必须让客户端重新取：文件名带的是内容 hash，URL 不变，
-			// 手机 WebView 与 Service Worker 会命中旧缓存，继续使用未改写的 helper，
-			// 导致资源请求退回根路径（Unable to preload CSS）。
-			resp.Header.Set("Cache-Control", "no-store, no-cache, must-revalidate")
+			// 带版本号（?v=构建号）的脚本内容只随安装包变化，允许浏览器长期缓存，二次打开不再
+			// 重复请求二十多个模块；无版本参数的脚本仍每次重新取，避免旧缓存继续使用未改写的 helper。
+			if resp.Request.URL.Query().Get("v") != "" {
+				resp.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				resp.Header.Set("Cache-Control", "no-store, no-cache, must-revalidate")
+			}
 		}
 		// 3.5) /api/model：只调整返回数组的顺序，把带推理档位（variants 里除 none 外
 		//      还有 low/medium/high）的模型排到前面。上游默认把不带档位的模型放在第一位，
@@ -593,6 +596,11 @@ func newProxy() *httputil.ReverseProxy {
 			resp.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
 			resp.Header.Set("Vary", "Accept-Encoding")
 			resp.Header.Del("ETag")
+		}
+		// 3.8) 字体与图标：同版本内不变，允许短期缓存，减少外网中转下的重复小请求
+		if resp.Request != nil && resp.StatusCode == 200 &&
+			(strings.Contains(resp.Request.URL.Path, "/fonts/") || strings.Contains(resp.Request.URL.Path, "/icons/")) {
+			resp.Header.Set("Cache-Control", "public, max-age=604800")
 		}
 		// 4) CSS：整段读出后改写 url(/...)
 		if resp.Request != nil && strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), ".css") {
@@ -937,7 +945,7 @@ func isPageEntry(p string) bool {
 	return p == PREFIX+"/"
 }
 
-// acceptsEncoding 判断客户端 Accept-Encoding 是否包含指定编码（忽略 q=0）
+// acceptsEncoding 判断客户端 Accept-Encoding 是否包含指定编码（支持通配 * 与 q 权重，q<=0 视为不接受）
 func acceptsEncoding(ae, want string) bool {
 	for _, part := range strings.Split(strings.ToLower(ae), ",") {
 		part = strings.TrimSpace(part)
@@ -945,13 +953,19 @@ func acceptsEncoding(ae, want string) bool {
 			continue
 		}
 		name := part
+		q := 1.0
 		if i := strings.Index(part, ";"); i >= 0 {
 			name = strings.TrimSpace(part[:i])
-			if strings.Contains(part[i:], "q=0") {
-				continue
+			for _, param := range strings.Split(part[i+1:], ";") {
+				param = strings.TrimSpace(param)
+				if strings.HasPrefix(param, "q=") {
+					if v, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64); err == nil {
+						q = v
+					}
+				}
 			}
 		}
-		if name == want {
+		if (name == want || name == "*") && q > 0 {
 			return true
 		}
 	}
@@ -959,7 +973,7 @@ func acceptsEncoding(ae, want string) bool {
 }
 
 // serveStaticWasm 用安装包内预压缩的 wasm 直出响应；找不到对应预压缩文件时返回 false 回退上游。
-// 在客户端声明支持的编码（br/zstd/gzip）里挑体积最小的那份发送。
+// 在客户端声明支持的编码（br / gzip）里挑体积最小的那份发送。
 func serveStaticWasm(w http.ResponseWriter, r *http.Request, p string) bool {
 	ae := r.Header.Get("Accept-Encoding")
 	name := strings.TrimPrefix(p, "/")
@@ -979,7 +993,6 @@ func serveStaticWasm(w http.ResponseWriter, r *http.Request, p string) bool {
 		}
 	}
 	try("br", ".br")
-	try("zstd", ".zst")
 	try("gzip", ".gz")
 	if bestFile == "" {
 		return false
