@@ -455,6 +455,40 @@ func indexByte(b []byte, c byte) int {
 	return -1
 }
 
+// retryTransport 包装上游传输：POST /api/session 返回 5xx 时用缓存的请求体重试一次。
+type retryTransport struct{ base http.RoundTripper }
+
+func (t retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if req.Method != "POST" || req.URL.Path != "/api/session" || req.Body == nil {
+		return base.RoundTrip(req)
+	}
+	body, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+	_ = req.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	mk := func() *http.Request {
+		r2 := req.Clone(req.Context())
+		r2.Body = io.NopCloser(bytes.NewReader(body))
+		r2.ContentLength = int64(len(body))
+		r2.TransferEncoding = nil
+		r2.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		return r2
+	}
+	resp, err := base.RoundTrip(mk())
+	if err != nil || resp.StatusCode < 500 {
+		return resp, err
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	_ = resp.Body.Close()
+	logf("retry: POST /api/session 上游 %d，重试一次；首次响应=%q", resp.StatusCode, string(b))
+	return base.RoundTrip(mk())
+}
+
 // retryMark 标记请求已经重放过一次，防止上游持续失败时无限递归重放。
 type retryMark struct{}
 
@@ -462,6 +496,9 @@ func newProxy() *httputil.ReverseProxy {
 	target := &url.URL{Scheme: "http", Host: UP_ADDR}
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.FlushInterval = -1 // SSE/打字机流式输出即时刷新；WebSocket 升级由 ReverseProxy 内建支持
+	// 创建会话偶发上游 500（手机端会停在「正在启动会话 / Checking delivery · server error」）：
+	// 同一请求体自动重试一次，降低偶发失败对发送消息的影响。
+	rp.Transport = retryTransport{base: http.DefaultTransport}
 	// 上游一律回未压缩内容：shim 需要对 HTML 做文本级改写，
 	// 若上游回 brotli/gzip 压缩体，改写会破坏数据导致浏览器渲染乱码（v2.2.0 实测）
 	origDir := rp.Director
@@ -502,6 +539,17 @@ func newProxy() *httputil.ReverseProxy {
 		_, _ = io.WriteString(w, "Bad Gateway")
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
+	// 排查用：记录上游 4xx/5xx 响应体（截断 2KB），便于定位手机端创建会话 500。
+	if resp.Request != nil && resp.StatusCode >= 400 && strings.HasPrefix(resp.Request.URL.Path, "/api/") &&
+		(resp.StatusCode >= 500 || !strings.Contains(resp.Request.URL.Path, "client-mcp")) &&
+		!strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		head, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		logf("upstream-err %d %s %s body=%q", resp.StatusCode, resp.Request.Method, resp.Request.URL.Path, string(head))
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
+	}
 		// 1) 站内 3xx 跳转补前缀（对齐 androidemu 的 rewriteLocation）
 		if loc := resp.Header.Get("Location"); loc != "" {
 			if strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, PREFIX) {
@@ -1073,17 +1121,22 @@ func serveStaticWasm(w http.ResponseWriter, r *http.Request, p string) bool {
 	return true
 }
 
+// writeGatewayStatus 返回当前项目目录与是否在「我的文件」可见（应用数据区内）。
+func writeGatewayStatus(w http.ResponseWriter) {
+	wd := workDir()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	// 应用自身数据区（VAR_DIR，即 应用文件/opencode）内的目录视为正确位置
+	varReal, _ := filepath.EvalSymlinks(VAR_DIR)
+	wdReal, _ := filepath.EvalSymlinks(wd)
+	visible := strings.HasPrefix(wdReal, varReal)
+	_, _ = fmt.Fprintf(w, `{"workdir":%q,"visible":%t}`, wd, visible)
+}
+
 func mux(rp *httputil.ReverseProxy) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("/gateway/status", func(w http.ResponseWriter, r *http.Request) {
-		wd := workDir()
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		// 应用自身数据区（VAR_DIR，即 应用文件/opencode）内的目录视为正确位置
-		varReal, _ := filepath.EvalSymlinks(VAR_DIR)
-		wdReal, _ := filepath.EvalSymlinks(wd)
-		visible := strings.HasPrefix(wdReal, varReal)
-		_, _ = fmt.Fprintf(w, `{"workdir":%q,"visible":%t}`, wd, visible)
+		writeGatewayStatus(w)
 	})
 
 	m.HandleFunc("/gateway/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -1092,13 +1145,7 @@ func mux(rp *httputil.ReverseProxy) http.Handler {
 	})
 	// 门户路径也要能拿到状态：页面补丁通过 /app/opencode/gateway/status 读取当前项目目录
 	m.HandleFunc(PREFIX+"/gateway/status", func(w http.ResponseWriter, r *http.Request) {
-		wd := workDir()
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		varReal, _ := filepath.EvalSymlinks(VAR_DIR)
-		wdReal, _ := filepath.EvalSymlinks(wd)
-		visible := strings.HasPrefix(wdReal, varReal)
-		_, _ = fmt.Fprintf(w, `{"workdir":%q,"visible":%t}`, wd, visible)
+		writeGatewayStatus(w)
 	})
 	// 补丁脚本：门户路径带前缀，必须同时注册带前缀与不带前缀的两种路径
 	shimHandler := func(w http.ResponseWriter, r *http.Request) {
@@ -1158,6 +1205,12 @@ func proxyRoute(rp *httputil.ReverseProxy, w http.ResponseWriter, r *http.Reques
 			p = "/"
 		}
 	}
+	// 直连端口（4096）入口没有独立注册 /gateway/status，这里统一兜底，
+	// 否则页面补丁拿到 404：项目目录提示条不显示、本地残留清理也拿不到 workdir。
+	if p == "/gateway/status" {
+		writeGatewayStatus(w)
+		return
+	}
 	// 前端除 /api/xxx 外还会探测 /provider、/agent（相对 base 解析而来）。
 	// 上游对这两个路径走 SPA 兜底回 HTML，被 guard 纠正成 404 后前端会认为
 	// 供应商/智能体列表为空（没有模型、没有推理强度）。直接映射到对应 API。
@@ -1178,6 +1231,13 @@ func proxyRoute(rp *httputil.ReverseProxy, w http.ResponseWriter, r *http.Reques
 	// 不记录任何 body 内容，避免用户输入进日志。
 	if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
 		logf("req %s cl=%d te=%q ct=%q", p, r.ContentLength, r.Header.Get("Transfer-Encoding"), r.Header.Get("Content-Type"))
+	}
+	// 排查用：记录创建会话请求体（仅 /api/session，不含聊天内容）。
+	if r.Method == "POST" && p == "/api/session" && r.ContentLength > 0 && r.ContentLength < 4096 {
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		logf("reqbody %s=%q", p, string(b))
+		r.Body = io.NopCloser(bytes.NewReader(b))
 	}
 	// 前端在个别辅助接口上会发空 body（Firefox 下更明显）。这些调用本质是「同步当前状态」，
 	// 空 body 说明前端没有要改的值，直接回 200 + 空结构视为成功：不转发上游、不弹提示。

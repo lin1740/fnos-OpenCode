@@ -365,8 +365,9 @@ const RUNTIME_SHIM = `(function(){
       }catch(e){}
       setTimeout(function(){
         try{
-          if(location.pathname.indexOf("/session/")>=0||location.href.indexOf("/session/")>=0)
-            location.href=PB+"/";
+          // Rune 前端不把会话 id 放进 location.pathname，这里不再按路径判断：
+          // 只要上次路由指向已失效的会话，就直接回到应用首页（首页会重新拉会话列表）。
+          if(location.pathname !== PB+"/" && location.pathname !== PB) location.href=PB+"/";
         }catch(e){}
       },700);
     }
@@ -375,7 +376,9 @@ const RUNTIME_SHIM = `(function(){
         if(p&&p.then){
           p.then(null,function(e){ rep("fetchrej",((e&&e.message)||String(e)).slice(0,220)); });
         }
-        if(p&&p.then&&u&&/\/api\/session\/[^/?]+$/.test(u)){
+        // 会话详情请求可能带 ?location[directory]=... 查询串，这里不能以 / 或 ? 结尾锚定，
+        // 否则失效会话 404 时永远不触发自愈，界面会一直停在打不开的旧会话里。
+        if(p&&p.then&&u&&/\/api\/session\/[^/?]+(\?|$)/.test(u)){
           return p.then(function(res){
             try{ if(res&&res.status===404)staleSession(); }catch(e){}
             return res;
@@ -544,6 +547,32 @@ const RUNTIME_SHIM = `(function(){
       }catch(e){}
     }
     setTimeout(_autoOpenProject,2600);
+
+    // 项目目录提示：常驻显示实际完整路径（审核/用户都能直接看到文件在哪）。
+    // 可见=绿色条；不可见=橙色条并给出修复指引。点击右侧 × 关闭。
+    setTimeout(function(){
+      try{
+        fetch(fix("/gateway/status")).then(function(r){return r.json();}).then(function(st){
+          if(!st || !st.workdir) return;
+          var vis = (st.visible === true);
+          var d = document.createElement("div");
+          d.style.cssText = "position:fixed;left:0;right:0;top:0;z-index:2147483600;padding:5px 34px 5px 12px;font:12.5px/1.5 system-ui;text-align:left;box-shadow:0 1px 4px rgba(0,0,0,.25)";
+          d.style.background = vis ? "#0f5132" : "#7c2d12";
+          d.style.color = vis ? "#d1e7dd" : "#fff2e8";
+          var x = document.createElement("span");
+          x.textContent = "✕";
+          x.style.cssText = "position:absolute;right:10px;top:4px;cursor:pointer;font-size:14px";
+          x.onclick = function(){ d.remove(); };
+          if(vis){
+            d.appendChild(document.createTextNode("项目文件目录（完整路径）：" + st.workdir + " —— 可在 文件管理 → 我的文件 中直接查看与编辑"));
+          }else{
+            d.appendChild(document.createTextNode("项目目录尚未在「我的文件」中（当前：" + st.workdir + "）。修复：文件管理 新建文件夹 → 设置→应用→OpenCode→访问权限 授权（需管理员）→ 重启应用"));
+          }
+          d.appendChild(x);
+          document.body.appendChild(d);
+        }).catch(function(){});
+      }catch(e){}
+    },3000);
 
 
 
