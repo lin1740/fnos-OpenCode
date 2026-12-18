@@ -96,68 +96,7 @@ const RUNTIME_SHIM = `(function(){
             return _cw.apply(console,arguments);
           };
         }catch(e){}
-        // 发送链路埋点：点击「发送」是否被页面收到、fetch 是否真的发出
-        document.addEventListener("click",function(e){
-          try{
-            var t=e.target,k=0;
-            while(t&&k<4){
-              var lab=(t.getAttribute&&t.getAttribute("aria-label")||"")+"|"+
-                      (t.children&&t.children.length===0?(t.textContent||""):"");
-              if(lab.indexOf("发送")>=0){ rep("tap","send:"+lab.slice(0,40)); break; }
-              t=t.parentElement; k++;
-            }
-          }catch(x){}
-        },true);
-        if(window.fetch){
-          var _f0=window.fetch;
-          window.fetch=function(a,b){
-            try{
-              var u=(a&&typeof a==="object"&&a.url)?a.url:String(a);
-              if(u&&u.indexOf("prompt")>=0) rep("fetch","prompt:"+u.slice(0,200));
-              return _f0.apply(this,arguments);
-            }catch(e){ rep("fetcherr",String(e&&e.message||e)); throw e; }
-          };
-        }
       }catch(e){}
-      setTimeout(function(){
-        try{
-          var b=document.body||document.documentElement, cs=getComputedStyle(b);
-          var txt=((document.body&&document.body.innerText)||"").length;
-          var all=document.querySelectorAll("*"), vis=0, i;
-          for(i=0;i<all.length&&i<4000;i++){
-            var r=all[i].getBoundingClientRect();
-            if(r.width>2&&r.height>2)vis++;
-          }
-          var base="";
-          try{ var bs=document.getElementsByTagName("base"); if(bs&&bs[0])base=bs[0].href||""; }catch(e){}
-          rep("snap",JSON.stringify({
-            ua:navigator.userAgent,w:innerWidth,h:innerHeight,dpr:devicePixelRatio,
-            base:base,path:location.pathname,textLen:txt,vis:vis,all:all.length,
-            bg:cs.backgroundColor,color:cs.color,
-            ldm:(window.CSS&&CSS.supports)?CSS.supports("color","light-dark(white,black)"):"n/a"
-          }));
-        }catch(e){ rep("snaperr",String(e&&e.message||e)); }
-      },7000);
-      setTimeout(function(){
-        try{
-          var b=document.body||document.documentElement;
-          var txt=((b&&b.innerText)||"").replace(/\s+/g," ").slice(0,400);
-          var ce=document.querySelectorAll("[contenteditable=true]").length;
-          var spin=document.querySelectorAll("svg animate,[class*=spinner],[class*=loading],[class*=skeleton]").length;
-          rep("snap2",JSON.stringify({
-            path:location.pathname,w:innerWidth,h:innerHeight,dpr:devicePixelRatio,
-            txt:txt,ce:ce,spin:spin,els:document.querySelectorAll("*").length,
-            ready:document.readyState,
-            send:(function(){var b=[...document.querySelectorAll('button')]
-              .find(function(x){return (x.textContent||'').trim()==='发送';});
-              return b?(b.disabled?'disabled':'enabled'):'no-btn';})(),
-            ctrls:[...document.querySelectorAll('button')]
-              .map(function(x){return x.getAttribute('aria-label')||'';})
-              .filter(function(v){return /模型|智能体|变体|图片/.test(v);}).slice(0,6),
-            api:JSON.stringify(window.__gwApi||{}).slice(0,260)
-          }));
-        }catch(e){ rep("snap2err",String(e&&e.message||e)); }
-      },25000);
     })();
     var P0=location.pathname;
     // 门户环境判定：地址栏带前缀，或服务端注入的 <base href> 指向门户前缀。
@@ -280,6 +219,38 @@ const RUNTIME_SHIM = `(function(){
       }catch(e){return u;}
     }
     window.__gwFix=fix;
+    // 首屏资源并行预取：主 wasm 下载/编译期间，先把随后必用的插件包、分块 wasm、拼写词库
+    // 并行取回内存；前端真正请求时直接命中，省去外网中转下逐个串行的 RTT。
+    var _pre={}, _nf=window.fetch;
+    var _PFX=[
+      "plugins/btw.psbcpack","plugins/context.psbcpack","plugins/details.psbcpack",
+      "plugins/file.psbcpack","plugins/goal.psbcpack","plugins/media.psbcpack",
+      "plugins/review.psbcpack","plugins/rune-ui.psbcpack","plugins/sources.psbcpack",
+      "plugins/terminal.psbcpack","plugins/usage.psbcpack","plugins/debug.psbcpack",
+      "psychoscript.9a78a097a871.wasm","shared.17125aa7a5a7.wasm",
+      "spell/en-US.aff","spell/en-US.dic","spell.wasm"
+    ];
+    function _preKey(u){
+      try{ return new URL(u,location.href).pathname; }catch(e){ return String(u||"").split("?")[0]; }
+    }
+    function _prefetch(){
+      try{
+        for(var i=0;i<_PFX.length;i++){
+          (function(p){
+            var u=PB+"/"+p;
+            try{
+              _nf.call(window,u,{credentials:"include"}).then(function(r){
+                if(!r||!r.ok)return;
+                var ct=(r.headers&&r.headers.get("content-type"))||"";
+                if(ct.indexOf("text/html")>=0)return;
+                return r.arrayBuffer().then(function(b){ _pre[_preKey(u)]={buf:b,ct:ct}; });
+              }).catch(function(){});
+            }catch(e){}
+          })(_PFX[i]);
+        }
+      }catch(e){}
+    }
+    setTimeout(_prefetch,600);
     // 事件流合并：HTTP/1.1 下浏览器对同一来源只给 6 条连接，而前端打开会话后
     // 会同时建 5~6 条 /api/event，把连接池占满 —— 之后发消息的 POST 只能排队，
     // 表现就是「点了发送没反应、服务端日志里连请求都没有」。
@@ -290,13 +261,32 @@ const RUNTIME_SHIM = `(function(){
     function isEventUrl(u){ return typeof u==="string" && /\/api\/event(\?|$)/.test(u); }
     function startHub(url){
       var hub={url:url,subs:[],dead:false,head:"",enc:null};
-      var ctrl=null;
+      var ctrl=null, hbT=0, hbEmpty=0;
       try{ ctrl=new AbortController(); }catch(e){}
+      // 事件流保活：40 多 MB/外网中转下小注释块可能被缓冲，前端 45 秒收不到字节就会判定断线并
+      // 进入重连，期间发送的消息会卡在「等待连接」。这里每 2 秒在浏览器侧合成 SSE 注释帧，
+      // 直接喂给订阅流（注释帧被标准 SSE 解析忽略，不产生任何事件、不改业务数据）。
+      var HB=new Uint8Array([58,32,107,101,101,112,97,108,105,118,101,10,10]); // ": keepalive\n\n"
       function flush(){
+        if(hub.dead)return;
+        hub.dead=true; hbEmpty=0;
+        try{ clearInterval(hbT); }catch(e){}
         for(var i=0;i<hub.subs.length;i++){ try{ hub.subs[i].ctl.close(); }catch(e){} }
-        hub.subs.length=0; hub.dead=true;
+        hub.subs.length=0;
         if(_hubs[url]===hub)delete _hubs[url];
       }
+      hbT=setInterval(function(){
+        if(hub.dead){ try{ clearInterval(hbT); }catch(e){} return; }
+        if(!hub.subs.length){
+          hbEmpty++;
+          if(hbEmpty>=4){ try{ if(ctrl)ctrl.abort(); }catch(e){} flush(); }
+          return;
+        }
+        hbEmpty=0;
+        for(var i=0;i<hub.subs.length;i++){
+          try{ hub.subs[i].ctl.enqueue(HB.slice()); }catch(e){}
+        }
+      },2000);
       try{
         _f.call(window,url,ctrl?{signal:ctrl.signal}:undefined).then(function(res){
           if(!res||!res.body||!res.body.getReader){ flush(); return; }
@@ -405,6 +395,16 @@ const RUNTIME_SHIM = `(function(){
             if(_m){var _k=_m[1];window.__gwApi[_k]=(window.__gwApi[_k]||0)+1;}
           }catch(e){}
           if(_eu&&isEventUrl(_eu)){ var _ss=sseSubscribe(_eu); if(_ss)return _ss; }
+          // 命中预取副本：直接用内存字节应答，不再走网络
+          try{
+            var _isGet=(typeof input==="string")?(!init||!init.method||String(init.method).toUpperCase()==="GET"):(input&&String(input.method||"GET").toUpperCase()==="GET");
+            var _pk=_eu?_preKey(_eu):"";
+            if(_isGet&&_pre[_pk]){
+              var _pc=_pre[_pk], _ph=new Headers();
+              if(_pc.ct)_ph.set("Content-Type",_pc.ct);
+              return Promise.resolve(new Response(_pc.buf.slice(0),{status:200,statusText:"OK",headers:_ph}));
+            }
+          }catch(e){}
           // 门户(fnOS 统一网关)靠 cookie 认人；2.6.0 前端(Rune/WASM)的请求带 credentials:"omit"，
           // 浏览器不带 cookie → fnOS 网关认不出会话 → API 被拦/跳登录页 → 应用判 Unreachable/Auth。
           // 这里对同源请求把 credentials 强制回 "include"（等价于 2.5.x 的默认行为）。
@@ -515,9 +515,8 @@ const RUNTIME_SHIM = `(function(){
     }
     function _autoOpenProject(){
       try{
-        // 手机 / 内嵌 WebView 下这段自动点击会误点「新建会话」，把界面卡在
-        // /new-session「正在新建会话…」，输入框没有模型、发送永远禁用。
-        // 桌面保留自动打开项目，手机端交给用户手动点，行为与官方一致。
+        // 手机 / 内嵌 WebView 下自动点击容易误触界面控件，桌面保留自动打开项目，
+        // 手机端交给用户手动点，行为与官方一致。
         var _ua=(navigator.userAgent||"").toLowerCase();
         if(/harmonyos|openharmony|arkweb|android|iphone|ipad/.test(_ua))return;
         if(sessionStorage.getItem("oc_auto_proj")==="1")return;
@@ -546,103 +545,16 @@ const RUNTIME_SHIM = `(function(){
     }
     setTimeout(_autoOpenProject,2600);
 
-    // 项目目录提示：常驻显示实际完整路径（审核/用户都能直接看到文件在哪）。
-    // 可见=绿色条；不可见=橙色条并给出修复指引。点击右侧 × 关闭。
+
+
+    // 预热：提前拉取服务商/智能体列表，缩短手机端首次进入的等待。
     setTimeout(function(){
       try{
-        fetch(fix("/gateway/status")).then(function(r){return r.json();}).then(function(st){
-          if(!st || !st.workdir) return;
-          var vis = (st.visible === true);
-          var d = document.createElement("div");
-          d.style.cssText = "position:fixed;left:0;right:0;top:0;z-index:2147483600;padding:5px 34px 5px 12px;font:12.5px/1.5 system-ui;text-align:left;box-shadow:0 1px 4px rgba(0,0,0,.25)";
-          d.style.background = vis ? "#0f5132" : "#7c2d12";
-          d.style.color = vis ? "#d1e7dd" : "#fff2e8";
-          var x = document.createElement("span");
-          x.textContent = "✕";
-          x.style.cssText = "position:absolute;right:10px;top:4px;cursor:pointer;font-size:14px";
-          x.onclick = function(){ d.remove(); };
-          if(vis){
-            d.appendChild(document.createTextNode("项目文件目录（完整路径）：" + st.workdir + " —— 可在 文件管理 → 我的文件 中直接查看与编辑"));
-          }else{
-            d.appendChild(document.createTextNode("项目目录尚未在「我的文件」中（当前：" + st.workdir + "）。修复：文件管理 新建文件夹 → 设置→应用→OpenCode→访问权限 授权（需管理员）→ 重启应用"));
-          }
-          d.appendChild(x);
-          document.body.appendChild(d);
-        }).catch(function(){});
-      }catch(e){}
-    },3000);
-
-
-
-    // 新建会话防抖：连点会创建多个会话。2.5 秒内重复点击直接吞掉，并显示轻提示。
-    var _lastNewSession = 0;
-    function _toast(msg){
-      try{
-        var id="__oc_toast__";
-        var el=document.getElementById(id);
-        if(!el){
-          el=document.createElement("div");
-          el.id=id;
-          el.style.cssText="position:fixed;left:50%;bottom:56px;transform:translateX(-50%);background:rgba(20,22,30,.92);color:#e5e7eb;padding:8px 16px;border-radius:8px;font:13px system-ui;z-index:2147483000;pointer-events:none;transition:opacity .3s";
-          document.body.appendChild(el);
-        }
-        el.textContent=msg;
-        el.style.opacity="1";
-        clearTimeout(el.__t);
-        el.__t=setTimeout(function(){ el.style.opacity="0"; },2600);
-      }catch(e){}
-    }
-    document.addEventListener("click",function(ev){
-      try{
-        var el=ev.target, hit=false;
-        for(var i=0;i<6&&el;i++){
-          if(el.tagName==="BUTTON"&&(el.getAttribute("aria-label")==="新建会话"||(el.innerText||"").trim()==="新建会话")){hit=true;break;}
-          el=el.parentElement;
-        }
-        if(!hit)return;
-        var now=Date.now();
-        if(now-_lastNewSession<2500){ ev.stopImmediatePropagation(); ev.preventDefault(); return; }
-        _lastNewSession=now;
-        _toast("正在新建会话…");
-        setTimeout(function(){
-          var t=document.body.innerText||"";
-          if(t.indexOf("随便问点什么")>=0||t.indexOf("可查看命令")>=0){
-            try{var el2=document.getElementById("__oc_toast__");if(el2)el2.style.opacity="0";}catch(e){}
-          }
-        },1800);
-      }catch(e){}
-    },true);
-
-    // 预热：提前拉取项目目录、服务商/智能体列表，缩短手机端首次进入的等待。
-    // 目录查询只取目录项，不递归读取项目文件内容；浏览器可复用这次响应。
-    setTimeout(function(){
-      try{
-        fetch(fix("/find/file?query=&dirs=true&limit=50"),{cache:"force-cache"}).catch(function(){});
         fetch(fix("/provider"),{cache:"force-cache"}).catch(function(){});
         fetch(fix("/agent"),{cache:"force-cache"}).catch(function(){});
       }catch(e){}
     },500);
 
-    // 「+ 新建会话」兜底：该按钮在无会话时可能只弹提示不建会话，
-    // 点击后 800ms 内未进入输入区则自动点页面中央的「新建会话」按钮。
-    document.addEventListener("click",function(ev){
-      try{
-        var el=ev.target, hit=false;
-        for(var i=0;i<6&&el;i++){
-          if(el.tagName==="BUTTON"&&el.getAttribute("aria-label")==="新建会话"){hit=true;break;}
-          el=el.parentElement;
-        }
-        if(!hit)return;
-        setTimeout(function(){
-          var t=document.body.innerText||"";
-          if(t.indexOf("随便问点什么")>=0||t.indexOf("可查看命令")>=0)return;
-          var bs=document.querySelectorAll("button");
-          for(var j=0;j<bs.length;j++){
-            if((bs[j].innerText||"").trim()==="新建会话"){bs[j].click();return;}
-          }
-        },800);
-      }catch(e){}
-    },true);
     // 清理浏览器本地残留：失效的 session id、指向不可读目录的项目路径。
     // 这些只存在 localStorage / sessionStorage 里，服务端清不到；不清会每次打开
     // 都带着旧状态请求，反复出现「找不到此会话」「Expected object」。

@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -597,6 +598,28 @@ func newProxy() *httputil.ReverseProxy {
 			resp.Header.Set("Vary", "Accept-Encoding")
 			resp.Header.Del("ETag")
 		}
+		// 3.75) 插件包/拼写词库/i18n/图标清单：上游按 identity 返回，这里对支持的客户端 gzip，
+		//       缩小外网中转下首屏需要串行下载的体积（浏览器自动解压，ETag 保留用于 304 复用）。
+		if resp.Request != nil && resp.StatusCode == 200 && shouldGzipStatic(resp.Request.URL.Path) &&
+			acceptsEncoding(reqAE(resp.Request), "gzip") && resp.Header.Get("Content-Encoding") == "" {
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+			resp.Body.Close()
+			if rerr == nil && len(body) > 0 {
+				out := body
+				if gz, ok := gzipBytes(body); ok {
+					out = gz
+					resp.Header.Set("Content-Encoding", "gzip")
+					if !strings.Contains(strings.ToLower(resp.Header.Get("Vary")), "accept-encoding") {
+						resp.Header.Add("Vary", "Accept-Encoding")
+					}
+				}
+				resp.Body = io.NopCloser(bytes.NewReader(out))
+				resp.ContentLength = int64(len(out))
+				resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+			} else {
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+			}
+		}
 		// 3.8) 字体与图标：同版本内不变，允许短期缓存，减少外网中转下的重复小请求
 		if resp.Request != nil && resp.StatusCode == 200 &&
 			(strings.Contains(resp.Request.URL.Path, "/fonts/") || strings.Contains(resp.Request.URL.Path, "/icons/")) {
@@ -632,7 +655,7 @@ func newProxy() *httputil.ReverseProxy {
 			resp.Header.Set("X-Accel-Buffering", "no")
 			resp.Header.Set("Connection", "keep-alive")
 			logf("sse: open proto=%s path=%s", reqProto(resp.Request), resp.Request.URL.Path)
-			resp.Body = &sseLogCloser{inner: newSSEKeepalive(resp.Body, 5*time.Second), start: time.Now()}
+			resp.Body = &sseLogCloser{inner: newSSEKeepalive(resp.Body, 3*time.Second), start: time.Now()}
 		}
 
 		// 5) SPA 回落保护：非 HTML 请求却拿到 HTML，说明上游兜底了，
@@ -656,6 +679,8 @@ func newProxy() *httputil.ReverseProxy {
 }
 
 // newSSEKeepalive 包装上游 SSE 流：空闲超过 interval 时注入 SSE 注释心跳。
+// 注释带约 2KB 填充：部分中转/代理会缓冲小块 chunked 数据，填充能促使及时下发，
+// 避免前端长时间收不到字节而误判断线（45 秒空闲重连）。
 // 只注入注释，不改事件语义；不补发、不广播任何合成事件。
 // 实测：网关往事件流里注入合成的 session.execution.succeeded 会破坏前端事件状态机，
 // 表现为 health 判 offline、Can't reach this server、composer 不渲染（模型/智能体控件缺失）。
@@ -685,6 +710,7 @@ func newSSEKeepalive(rc io.ReadCloser, interval time.Duration) io.ReadCloser {
 		defer pw.Close()
 		t := time.NewTicker(interval)
 		defer t.Stop()
+		payload := []byte(": keepalive" + strings.Repeat(" ", 2048) + "\n\n")
 		last := time.Now()
 		for {
 			select {
@@ -702,7 +728,7 @@ func newSSEKeepalive(rc io.ReadCloser, interval time.Duration) io.ReadCloser {
 				}
 			case <-t.C:
 				if time.Since(last) >= interval {
-					if _, err := pw.Write([]byte(": keepalive\n\n")); err != nil {
+					if _, err := pw.Write(payload); err != nil {
 						rc.Close()
 						return
 					}
@@ -938,6 +964,37 @@ func normalizeLocationBody(b []byte) ([]byte, bool) {
 
 // isPageEntry 判断是否为门户入口页（"/" 或带前缀的 "/"）。
 // 手机 WebView 请求首页常发 Accept: */*，入口页必须照常注入补丁，否则白屏。
+// shouldGzipStatic 判断哪些静态资源响应可在网关侧做 gzip（内容不参与路径改写）。
+func shouldGzipStatic(p string) bool {
+	if strings.HasPrefix(p, "/plugins/") || strings.HasPrefix(p, "/spell/") || strings.HasPrefix(p, "/i18n/") {
+		return true
+	}
+	return strings.HasPrefix(p, "/icons/") && strings.HasSuffix(strings.ToLower(p), ".json")
+}
+
+// gzipBytes 压缩静态资源；压缩后体积至少省 5% 才采用，避免压缩率不足时白忙。
+func gzipBytes(b []byte) ([]byte, bool) {
+	if len(b) < 512 {
+		return nil, false
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+	if err != nil {
+		return nil, false
+	}
+	if _, err = zw.Write(b); err != nil {
+		_ = zw.Close()
+		return nil, false
+	}
+	if err = zw.Close(); err != nil {
+		return nil, false
+	}
+	if buf.Len() >= len(b)-len(b)/20 {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
 func isPageEntry(p string) bool {
 	if p == "" || p == "/" || p == string(PB) {
 		return true
