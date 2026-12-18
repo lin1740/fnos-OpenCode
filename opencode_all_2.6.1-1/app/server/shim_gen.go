@@ -176,6 +176,27 @@ const RUNTIME_SHIM = `(function(){
       if(_rune) history.replaceState(null,"","/");
       else if(window.__gwApi)window.__gwApi.rune=1;
     }catch(e){}
+    // Rune 前端启动时先尝试 WebAssembly.compileStreaming 编译 27MB 主 wasm。
+    // 部分 WebView / 代理组合下流式编译会在下载完成后才失败，boot.js 随即把整个 wasm
+    // 重新下载一遍再编译（手机外网中转下等于多等一倍时间）。这里换成 API 等价的
+    // 「读取字节再编译」实现：同一份 Response 只下载一次，任何浏览器都走这条路。
+    try{
+      if(document.querySelector('meta[name="x-gw-rune"]') && typeof WebAssembly==="object" && typeof WebAssembly.compileStreaming==="function"){
+        var _cs=function(src){
+          return Promise.resolve(src).then(function(r){
+            if(!r||typeof r.arrayBuffer!=="function")throw new TypeError("compileStreaming: invalid response");
+            return r.arrayBuffer();
+          }).then(function(b){ return WebAssembly.compile(b); });
+        };
+        try{ Object.defineProperty(WebAssembly,"compileStreaming",{value:_cs,writable:true,configurable:true}); }
+        catch(e1){ try{ WebAssembly.compileStreaming=_cs; }catch(e2){} }
+      }
+    }catch(e){}
+    // 关闭 wasm 预热 worker：boot.js 在 hasJspi && userAgentData && deviceMemory>=4 && cores>=4 时
+    // 会另起最多 3 个 worker，各自再下载一份 27MB wasm 编译；手机/外网中转下只会更慢。
+    try{
+      Object.defineProperty(navigator,"deviceMemory",{get:function(){return 2;},configurable:true});
+    }catch(e5){ try{ navigator.deviceMemory=2; }catch(e6){} }
     // 2.6.0 Rune/WASM 客户端：读地址栏 #token= / ?auth_token= 完成配对。
     // 刚才 replaceState 会把原参数清掉，这里把网关预取的令牌补回 hash，前端启动时消费。
     try{
@@ -219,34 +240,6 @@ const RUNTIME_SHIM = `(function(){
             if(!_hit)_v.list.push({type:"http",http:{url:_base,username:"opencode",password:_tk}});
             localStorage.setItem(_k,JSON.stringify(_v));
           }catch(e3){}
-          // 2.6.0/2.6.1 前端首次加载要拉取并编译很大的 wasm，期间页面是纯白的。
-          // 这里加一个同风格的「正在加载界面…」遮罩，等首次绘制事件 runepresent 到达就撤掉，
-          // 让用户知道在加载而不是白屏卡死。
-          try{
-            var _mk=function(){
-              try{
-                if(document.getElementById("gw-loading"))return;
-                var d=document.createElement("div");
-                d.id="gw-loading";
-                d.style.cssText="position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;background:#fafafa;color:#334155;font:14px/1.6 system-ui,sans-serif;";
-                d.innerHTML="<div style=\"width:26px;height:26px;border:3px solid #cbd5e1;border-top-color:#0ea5e9;border-radius:50%;animation:gwspin .8s linear infinite\"></div><div>OpenCode 正在加载界面…</div><style>@keyframes gwspin{to{transform:rotate(360deg)}}</style>";
-                document.body.appendChild(d);
-                var hide=function(){var x=document.getElementById("gw-loading");if(x&&x.parentNode)x.parentNode.removeChild(x);};
-                document.addEventListener("runepresent",hide,{once:true});
-                window.addEventListener("error",hide,true);
-                var n=0;var t=setInterval(function(){if(++n>240){clearInterval(t);hide();}},250);
-              }catch(e4){}
-            };
-            if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",_mk);else _mk();
-          }catch(e4){}
-          // 手机 WebView 首屏慢：boot.js 在 hasJspi && userAgentData && deviceMemory>=4 && cores>=4 时会起
-          // 最多 3 个 warm worker 再各拉一份 27MB wasm 编译，弱网/小内存机上反而拖慢到几十秒。
-          // 手机 UA 下把 deviceMemory 报成 2，关掉预热 worker（首屏只拉一份 wasm）。
-          try{
-            if(/harmonyos|openharmony|arkweb|android|iphone|ipad|mobile/i.test(navigator.userAgent||"")){
-              Object.defineProperty(navigator,"deviceMemory",{get:function(){return 2;},configurable:true});
-            }
-          }catch(e5){}
           var _ctrl=new AbortController();
           var _e={auth:_auth,controller:_ctrl,promise:null,done:undefined};
           _e.promise=fetch(_iu,{headers:{Authorization:_auth},credentials:"omit",cache:"no-store",redirect:"manual",signal:_ctrl.signal}).then(function(r){

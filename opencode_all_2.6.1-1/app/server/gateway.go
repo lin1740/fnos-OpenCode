@@ -59,6 +59,26 @@ var (
 
 var PB = []byte(PREFIX)
 
+// BR_DIR：安装包自带的预压缩 wasm（br/gzip）。内容来自同一版本上游二进制内置资源，
+// 仅用于把 27MB 主 wasm 与分块 wasm 以压缩形式发给浏览器，加快手机/外网中转的首屏加载。
+var BR_DIR = filepath.Join(APP_DEST, "server", "br")
+
+// wasmFileRe 只匹配 BR_DIR 中存在的普通 wasm 文件名，避免任意路径落到静态分支
+var wasmFileRe = regexp.MustCompile(`^/[A-Za-z0-9][A-Za-z0-9_.-]*\.wasm$`)
+
+// aeMark 把入站请求的 Accept-Encoding 从 proxyRoute 带到 ModifyResponse（Director 会把它覆盖为 identity）
+type aeMark struct{}
+
+func reqAE(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if v, ok := r.Context().Value(aeMark{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 func envOr(k, d string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
@@ -159,7 +179,7 @@ func doStart() {
 	killStale()
 	logf("start: 拉起 supervise")
 	cmd := exec.Command(os.Args[0], "supervise")
-	cmd.Env = append(os.Environ())
+	cmd.Env = os.Environ()
 	cmd.Stdout, _ = os.OpenFile(LOG_FILE, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	cmd.Stderr = cmd.Stdout
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -457,10 +477,11 @@ func newProxy() *httputil.ReverseProxy {
 	}
 	// 上游（opencode serve）尚未就绪时等待重试，避免应用刚启动时首次访问出现 502。
 	// 每个请求只重放一次，且客户端已断开时不再重放——否则上游持续失败会每秒重放同一资源。
+	// 等待期间浏览器显示的是正常加载中，不插入任何自定义提示页；超时只回纯文本错误。
 	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		retried, _ := r.Context().Value(retryMark{}).(bool)
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !retried {
-			for i := 0; i < 30; i++ { // 最多等约 15 秒
+			for i := 0; i < 120; i++ { // 最多等约 60 秒
 				if r.Context().Err() != nil {
 					return
 				}
@@ -475,9 +496,9 @@ func newProxy() *httputil.ReverseProxy {
 			}
 		}
 		logf("proxy error: %s %s: %v", r.Method, r.URL.Path, err)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = io.WriteString(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>OpenCode 启动中</title><style>body{margin:0;font:15px/1.7 system-ui;background:#16181f;color:#e2e8f0;display:flex;min-height:100vh;align-items:center;justify-content:center}</style></head><body><div style="text-align:center"><h1 style="font-size:18px">OpenCode 正在启动…</h1><p style="color:#94a3b8;font-size:13px">服务就绪后会自动刷新，请稍候</p></div></body></html>`)
+		_, _ = io.WriteString(w, "Bad Gateway")
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
 		// 1) 站内 3xx 跳转补前缀（对齐 androidemu 的 rewriteLocation）
@@ -492,7 +513,7 @@ func newProxy() *httputil.ReverseProxy {
 		if resp.Request != nil && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") && (strings.Contains(resp.Request.Header.Get("Accept"), "text/html") || isPageEntry(resp.Request.URL.Path)) {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(MAX_HTML_BUF)))
 			resp.Body.Close()
-			logf("page: proto=%s ua=%s accept=%s", reqProto(resp.Request), shortUA(resp.Request.Header.Get("User-Agent")), resp.Request.Header.Get("Accept"))
+			logf("page: proto=%s ae=%s ua=%s accept=%s", reqProto(resp.Request), reqAE(resp.Request), shortUA(resp.Request.Header.Get("User-Agent")), resp.Request.Header.Get("Accept"))
 			// 2.6.0 起前端是 Rune/WASM 客户端，首屏要求「连接到服务器」（配对链接或密码），
 			// 不再像 2.5.x 那样自动用页面鉴权。这里服务端先拿一枚配对令牌，由补丁写进地址栏
 			// 的 #token= 供前端启动时消费（与官方 `opencode pair` 生成的链接等价）。
@@ -561,6 +582,16 @@ func newProxy() *httputil.ReverseProxy {
 			resp.ContentLength = int64(len(body))
 			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 			resp.Header.Del("Content-Encoding")
+			resp.Header.Del("ETag")
+		}
+		// 3.7) wasm：文件名/查询串带构建版本，内容随版本变化，允许浏览器长期缓存；
+		//      支持 br/gzip 的客户端在 proxyRoute 已直接命中预压缩文件，这里兜底补头。
+		if resp.Request != nil && strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), ".wasm") {
+			if resp.Header.Get("Content-Type") == "" {
+				resp.Header.Set("Content-Type", "application/wasm")
+			}
+			resp.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
+			resp.Header.Set("Vary", "Accept-Encoding")
 			resp.Header.Del("ETag")
 		}
 		// 4) CSS：整段读出后改写 url(/...)
@@ -906,6 +937,72 @@ func isPageEntry(p string) bool {
 	return p == PREFIX+"/"
 }
 
+// acceptsEncoding 判断客户端 Accept-Encoding 是否包含指定编码（忽略 q=0）
+func acceptsEncoding(ae, want string) bool {
+	for _, part := range strings.Split(strings.ToLower(ae), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name := part
+		if i := strings.Index(part, ";"); i >= 0 {
+			name = strings.TrimSpace(part[:i])
+			if strings.Contains(part[i:], "q=0") {
+				continue
+			}
+		}
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+// serveStaticWasm 用安装包内预压缩的 wasm 直出响应；找不到对应预压缩文件时返回 false 回退上游。
+// 在客户端声明支持的编码（br/zstd/gzip）里挑体积最小的那份发送。
+func serveStaticWasm(w http.ResponseWriter, r *http.Request, p string) bool {
+	ae := r.Header.Get("Accept-Encoding")
+	name := strings.TrimPrefix(p, "/")
+	var bestFile, bestEnc string
+	bestSize := int64(-1)
+	try := func(enc, ext string) {
+		if !acceptsEncoding(ae, enc) {
+			return
+		}
+		f := filepath.Join(BR_DIR, name+ext)
+		st, err := os.Stat(f)
+		if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+			return
+		}
+		if bestSize < 0 || st.Size() < bestSize {
+			bestSize, bestFile, bestEnc = st.Size(), f, enc
+		}
+	}
+	try("br", ".br")
+	try("zstd", ".zst")
+	try("gzip", ".gz")
+	if bestFile == "" {
+		return false
+	}
+	f, err := os.Open(bestFile)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/wasm")
+	w.Header().Set("Content-Encoding", bestEnc)
+	w.Header().Set("Content-Length", strconv.FormatInt(bestSize, 10))
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Vary", "Accept-Encoding")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != "HEAD" {
+		_, _ = io.Copy(w, f)
+	}
+	logf("wasm: %s %s %s (%d B)", r.Method, p, bestEnc, bestSize)
+	return true
+}
+
 func mux(rp *httputil.ReverseProxy) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("/gateway/status", func(w http.ResponseWriter, r *http.Request) {
@@ -1000,6 +1097,13 @@ func proxyRoute(rp *httputil.ReverseProxy, w http.ResponseWriter, r *http.Reques
 	case "/agent":
 		p = "/api/agent"
 	}
+	// wasm 静态资源：命中安装包内预压缩文件时直接响应（br 优先，其次 gzip），
+	// 避免 27MB 主 wasm 在手机/外网中转下长时间下载；未命中或客户端不支持时正常转发上游。
+	if (r.Method == "GET" || r.Method == "HEAD") && wasmFileRe.MatchString(p) {
+		if serveStaticWasm(w, r, p) {
+			return
+		}
+	}
 	// 记录写请求的传输层长度与类型，用于区分「前端没发 body」与「网关读丢 body」。
 	// 不记录任何 body 内容，避免用户输入进日志。
 	if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
@@ -1080,6 +1184,7 @@ self.addEventListener("activate",function(e){e.waitUntil(self.registration.unreg
 		return
 	}
 	ctx := context.WithValue(r.Context(), protoMark{}, r.Proto)
+	ctx = context.WithValue(ctx, aeMark{}, r.Header.Get("Accept-Encoding"))
 	r2 := r.Clone(ctx)
 	r2.URL.Path = p
 	r2.URL.RawPath = ""
