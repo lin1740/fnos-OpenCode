@@ -2,7 +2,7 @@
 
 [中文](README.md) | **English**
 
-> **License: MIT** — This repository (the third-party fnOS packaging scripts and Go gateway) uses the same [MIT License](LICENSE) as the upstream [OpenCode](https://github.com/anomalyco/opencode) project. You may use, copy, modify, merge, publish, distribute, sublicense and sell it freely, **provided the original copyright and permission notices are retained**; the software is provided "as is", without warranty of any kind. See [LICENSE](LICENSE) and section 5 "Open Source Notes" below.
+> **License: MIT** — This repository (the third-party fnOS packaging scripts and Go gateway) uses the same [MIT License](LICENSE) as the upstream [OpenCode](https://github.com/anomalyco/opencode) project. You may use, copy, modify, merge, publish, distribute, sublicense and sell it freely, **provided the original copyright and permission notices are retained**; the software is provided "as is", without warranty of any kind. See [LICENSE](LICENSE) and section 5 "Open Source Notes" below. (License history: historical releases before 2.6.4 were published under Apache License 2.0 and those copies remain valid under Apache-2.0; starting from 2.6.4 this repository is unified under the MIT License, same as upstream.)
 
 Run the open-source AI coding agent **OpenCode** on fnOS (FeiNiu NAS) with one click. Once installed it runs as a background service: open it from the fnOS desktop and let the AI read code, edit files, run commands and tests — all from the browser, no terminal required.
 

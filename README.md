@@ -2,7 +2,7 @@
 
 **中文** | [English](README.en.md)
 
-> **开源许可证：MIT** — 本仓库（飞牛 fnOS 第三方封装脚本与 Go 网关）与上游 [OpenCode](https://github.com/anomalyco/opencode) 一致，采用 [MIT License](LICENSE) 开源。你可以自由使用、复制、修改、合并、发布、分发、再许可和销售，**前提是保留原始版权声明与许可声明**；软件按「现状」提供，不附带任何明示或默示的担保。详见 [LICENSE](LICENSE) 与文末「[五、开源说明](#五开源说明)」。
+> **开源许可证：MIT** — 本仓库（飞牛 fnOS 第三方封装脚本与 Go 网关）与上游 [OpenCode](https://github.com/anomalyco/opencode) 一致，采用 [MIT License](LICENSE) 开源。你可以自由使用、复制、修改、合并、发布、分发、再许可和销售，**前提是保留原始版权声明与许可声明**；软件按「现状」提供，不附带任何明示或默示的担保。详见 [LICENSE](LICENSE) 与文末「[五、开源说明](#五开源说明)」。（许可证沿革：2.6.4 之前发布的历史版本当时采用 Apache License 2.0，已发布的副本继续按 Apache-2.0 有效；自 2.6.4 起本仓库与上游一致统一为 MIT License。）
 
 在飞牛 fnOS 上一键运行开源 AI 编程智能体 **OpenCode**：装完就是后台服务，从飞牛桌面点开，让 AI 在服务器上读代码、改文件、跑命令、执行测试，全程浏览器操作，不用碰命令行。
 
