@@ -39,7 +39,7 @@ import (
 	"time"
 )
 
-const VERSION = "1.19.3"
+const VERSION = "2.6.4"
 
 var (
 	APP_DEST  = envOr("TRIM_APPDEST", "/var/apps/opencode/target")
@@ -455,39 +455,51 @@ func indexByte(b []byte, c byte) int {
 	return -1
 }
 
-// retryTransport 包装上游传输：POST /api/session 返回 5xx 时用缓存的请求体重试一次。
-type retryTransport struct{ base http.RoundTripper }
+// 仅在客户端提供稳定 ID 时核对创建结果。Session.create 和 Session.get
+// 返回相同的 {data: session}。写入后响应失败时，用同一认证读回，不重放 POST。
+type sessionTransport struct{ base http.RoundTripper }
+type createID struct{}
 
-func (t retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	base := t.base
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	if req.Method != "POST" || req.URL.Path != "/api/session" || req.Body == nil {
-		return base.RoundTrip(req)
-	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
-	_ = req.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	mk := func() *http.Request {
-		r2 := req.Clone(req.Context())
-		r2.Body = io.NopCloser(bytes.NewReader(body))
-		r2.ContentLength = int64(len(body))
-		r2.TransferEncoding = nil
-		r2.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-		return r2
-	}
-	resp, err := base.RoundTrip(mk())
-	if err != nil || resp.StatusCode < 500 {
+func (t sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	id, _ := req.Context().Value(createID{}).(string)
+	if err != nil || id == "" || resp.StatusCode < 500 || req.Context().Err() != nil {
 		return resp, err
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-	_ = resp.Body.Close()
-	logf("retry: POST /api/session 上游 %d，重试一次；首次响应=%q", resp.StatusCode, string(b))
-	return base.RoundTrip(mk())
+	ctx, cancel := context.WithTimeout(req.Context(), 1500*time.Millisecond)
+	defer cancel()
+	check := req.Clone(ctx)
+	check.Method = http.MethodGet
+	check.URL.Path += "/" + id
+	check.Body, check.GetBody, check.ContentLength, check.TransferEncoding = nil, nil, 0, nil
+	check.Header.Del("Content-Length")
+	check.Header.Del("Content-Type")
+	check.Header.Del("Content-Encoding")
+	check.Header.Set("Cache-Control", "no-cache")
+	res, e := t.base.RoundTrip(check)
+	if e != nil {
+		return resp, nil
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return resp, nil
+	}
+	b, e := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	var result struct{ Data struct{ ID string } }
+	if e != nil || json.Unmarshal(b, &result) != nil || result.Data.ID != id {
+		return resp, nil
+	}
+	resp.Body.Close()
+	res.Request = req
+	res.Body = io.NopCloser(bytes.NewReader(b))
+	res.ContentLength = int64(len(b))
+	res.Header.Set("Content-Length", strconv.Itoa(len(b)))
+	res.TransferEncoding = nil
+	logf("session: confirmed created after upstream %d", resp.StatusCode)
+	return res, nil
 }
+
+var validSessionID = regexp.MustCompile("^ses_[A-Za-z0-9_-]{1,128}$")
 
 // retryMark 标记请求已经重放过一次，防止上游持续失败时无限递归重放。
 type retryMark struct{}
@@ -496,9 +508,7 @@ func newProxy() *httputil.ReverseProxy {
 	target := &url.URL{Scheme: "http", Host: UP_ADDR}
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.FlushInterval = -1 // SSE/打字机流式输出即时刷新；WebSocket 升级由 ReverseProxy 内建支持
-	// 创建会话偶发上游 500（手机端会停在「正在启动会话 / Checking delivery · server error」）：
-	// 同一请求体自动重试一次，降低偶发失败对发送消息的影响。
-	rp.Transport = retryTransport{base: http.DefaultTransport}
+	rp.Transport = sessionTransport{base: http.DefaultTransport}
 	// 上游一律回未压缩内容：shim 需要对 HTML 做文本级改写，
 	// 若上游回 brotli/gzip 压缩体，改写会破坏数据导致浏览器渲染乱码（v2.2.0 实测）
 	origDir := rp.Director
@@ -539,17 +549,10 @@ func newProxy() *httputil.ReverseProxy {
 		_, _ = io.WriteString(w, "Bad Gateway")
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
-	// 排查用：记录上游 4xx/5xx 响应体（截断 2KB），便于定位手机端创建会话 500。
-	if resp.Request != nil && resp.StatusCode >= 400 && strings.HasPrefix(resp.Request.URL.Path, "/api/") &&
-		(resp.StatusCode >= 500 || !strings.Contains(resp.Request.URL.Path, "client-mcp")) &&
-		!strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		head, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		logf("upstream-err %d %s %s body=%q", resp.StatusCode, resp.Request.Method, resp.Request.URL.Path, string(head))
-		resp.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
-	}
+		if resp.Request != nil && strings.HasPrefix(resp.Request.URL.Path, "/api/") && resp.StatusCode >= 400 {
+			logf("upstream-err %d %s %s", resp.StatusCode, resp.Request.Method, resp.Request.URL.Path)
+			return nil
+		}
 		// 1) 站内 3xx 跳转补前缀（对齐 androidemu 的 rewriteLocation）
 		if loc := resp.Header.Get("Location"); loc != "" {
 			if strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, PREFIX) {
@@ -695,15 +698,12 @@ func newProxy() *httputil.ReverseProxy {
 			resp.Header.Del("ETag")
 			resp.Header.Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		}
-		// 4.5) SSE（事件流 /api/event）：空闲注入心跳 + 加固响应头。
-		//     外网中转/移动网络可能按空闲超时回收长连接，这里让链路持续有字节流动，
-		//     降低事件流被中间设备断开的概率；只注入 SSE 注释，不改事件语义。
-		if resp.Request != nil && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-			resp.Header.Set("Cache-Control", "no-cache, no-transform")
+		if resp.StatusCode == 200 && strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+			resp.Header.Set("Cache-Control", "no-store, no-transform")
 			resp.Header.Set("X-Accel-Buffering", "no")
-			resp.Header.Set("Connection", "keep-alive")
-			logf("sse: open proto=%s path=%s", reqProto(resp.Request), resp.Request.URL.Path)
-			resp.Body = &sseLogCloser{inner: newSSEKeepalive(resp.Body, 3*time.Second), start: time.Now()}
+			resp.Header.Del("Content-Length")
+			resp.ContentLength = -1
+			resp.Body = &paddedEvents{ReadCloser: resp.Body}
 		}
 
 		// 5) SPA 回落保护：非 HTML 请求却拿到 HTML，说明上游兜底了，
@@ -726,66 +726,35 @@ func newProxy() *httputil.ReverseProxy {
 	return rp
 }
 
-// newSSEKeepalive 包装上游 SSE 流：空闲超过 interval 时注入 SSE 注释心跳。
-// 注释带约 2KB 填充：部分中转/代理会缓冲小块 chunked 数据，填充能促使及时下发，
-// 避免前端长时间收不到字节而误判断线（45 秒空闲重连）。
-// 只注入注释，不改事件语义；不补发、不广播任何合成事件。
-// 实测：网关往事件流里注入合成的 session.execution.succeeded 会破坏前端事件状态机，
-// 表现为 health 判 offline、Can't reach this server、composer 不渲染（模型/智能体控件缺失）。
-func newSSEKeepalive(rc io.ReadCloser, interval time.Duration) io.ReadCloser {
-	pr, pw := io.Pipe()
-	type chunk struct {
-		data []byte
-		err  error
+// 上游每 15s 发真实心跳。仅在完整帧后追加注释，帮助中转立即冲刷首帧及空闲后的首包。
+// 不在半帧中插入数据，不伪造在线状态。Close 直接取消上游读取。
+var eventPadding = []byte(":" + strings.Repeat(" ", 8192) + "\n\n")
+
+type paddedEvents struct {
+	io.ReadCloser
+	last    time.Time
+	prev    byte
+	padding []byte
+}
+
+func (s *paddedEvents) Read(p []byte) (int, error) {
+	if len(s.padding) > 0 {
+		n := copy(p, s.padding)
+		s.padding = s.padding[n:]
+		return n, nil
 	}
-	ch := make(chan chunk, 32)
-	go func() {
-		buf := make([]byte, 32*1024)
-		for {
-			n, err := rc.Read(buf)
-			if n > 0 {
-				d := make([]byte, n)
-				copy(d, buf[:n])
-				ch <- chunk{data: d}
-			}
-			if err != nil {
-				ch <- chunk{err: err}
-				return
-			}
+	n, e := s.ReadCloser.Read(p)
+	if n > 0 {
+		end := p[n-1] == '\n' && ((n > 1 && p[n-2] == '\n') || (n == 1 && s.prev == '\n'))
+		s.prev = p[n-1]
+		if end && e == nil && time.Since(s.last) > 5*time.Second {
+			s.last = time.Now()
+			k := copy(p[n:], eventPadding)
+			s.padding = eventPadding[k:]
+			n += k
 		}
-	}()
-	go func() {
-		defer pw.Close()
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		payload := []byte(": keepalive" + strings.Repeat(" ", 2048) + "\n\n")
-		last := time.Now()
-		for {
-			select {
-			case c := <-ch:
-				if len(c.data) > 0 {
-					if _, err := pw.Write(c.data); err != nil {
-						rc.Close()
-						return
-					}
-					last = time.Now()
-				}
-				if c.err != nil {
-					rc.Close()
-					return
-				}
-			case <-t.C:
-				if time.Since(last) >= interval {
-					if _, err := pw.Write(payload); err != nil {
-						rc.Close()
-						return
-					}
-					last = time.Now()
-				}
-			}
-		}
-	}()
-	return pr
+	}
+	return n, e
 }
 
 // protoMark 把客户端 HTTP 协议从入站请求带到 ModifyResponse（回上游的请求 Proto 恒为 1.1）。
@@ -799,25 +768,6 @@ func reqProto(r *http.Request) string {
 		return v
 	}
 	return "?"
-}
-
-// sseLogCloser 只记录事件流的存活时长与关闭原因，不改变任何字节。
-type sseLogCloser struct {
-	inner io.ReadCloser
-	start time.Time
-}
-
-func (s *sseLogCloser) Read(p []byte) (int, error) {
-	n, err := s.inner.Read(p)
-	if err != nil {
-		logf("sse: close after %s (%v)", time.Since(s.start).Round(time.Second), err)
-	}
-	return n, err
-}
-
-func (s *sseLogCloser) Close() error {
-	logf("sse: closed by client after %s", time.Since(s.start).Round(time.Second))
-	return s.inner.Close()
 }
 
 // svcBaseRe 匹配「返回 location.origin 的零参函数体」：
@@ -1188,12 +1138,13 @@ func (w *statusWriter) Flush() {
 
 // proxyRoute：剥离 /app/opencode 前缀 → 注入 shim / 改写 CSS → 转发上游
 func proxyRoute(rp *httputil.ReverseProxy, w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	sw := &statusWriter{ResponseWriter: w}
 	defer func() {
 		if sw.code == 0 {
 			sw.code = 200
 		}
-		logf("%s %s -> %d", r.Method, r.URL.Path, sw.code)
+		logf("%s %s -> %d (%dms)", r.Method, r.URL.Path, sw.code, time.Since(started).Milliseconds())
 	}()
 	w = sw
 	p := r.URL.Path
@@ -1232,53 +1183,42 @@ func proxyRoute(rp *httputil.ReverseProxy, w http.ResponseWriter, r *http.Reques
 	if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
 		logf("req %s cl=%d te=%q ct=%q", p, r.ContentLength, r.Header.Get("Transfer-Encoding"), r.Header.Get("Content-Type"))
 	}
-	// 排查用：记录创建会话请求体（仅 /api/session，不含聊天内容）。
-	if r.Method == "POST" && p == "/api/session" && r.ContentLength > 0 && r.ContentLength < 4096 {
-		b, _ := io.ReadAll(r.Body)
-		r.Body.Close()
-		logf("reqbody %s=%q", p, string(b))
-		r.Body = io.NopCloser(bytes.NewReader(b))
-	}
-	// 前端在个别辅助接口上会发空 body（Firefox 下更明显）。这些调用本质是「同步当前状态」，
-	// 空 body 说明前端没有要改的值，直接回 200 + 空结构视为成功：不转发上游、不弹提示。
-	// 注意不能用 204——前端 SDK 会把 204 当成 UnexpectedStatus 报错。
-	if r.Method == "POST" && r.ContentLength == 0 {
-		if (strings.HasPrefix(p, "/api/session/") &&
-			(strings.HasSuffix(p, "/model") || strings.HasSuffix(p, "/agent") ||
-				strings.HasSuffix(p, "/view") || strings.HasSuffix(p, "/prompt") ||
-				strings.HasSuffix(p, "/prompt_async"))) ||
-			p == "/api/worktree/refresh" {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"data":{}}`)
-			logf("noop: 空 body 的 %s 已直接返回 200", p)
+	// 手机中转可能使用 chunked。小请求统一处理，超限的流保留剩余字节。
+	if r.Method == "POST" && (p == "/api/session" || strings.HasPrefix(p, "/api/session/")) && r.ContentLength <= 1<<20 {
+		b, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+		if err != nil {
+			http.Error(w, "incomplete request", 400)
 			return
 		}
-	}
-	// 空 body 的写请求补 {}：2.2.7 起前端在个别状态下会发出没有请求体的 POST
-	// （例如停留在失效会话页时），上游直接回 400 Expected object。
-	// 只在 Content-Length 明确为 0 时补，有 body 的请求完全不碰。
-	if r.Method == "POST" && r.ContentLength == 0 {
-		b := []byte("{}")
-		r.Body = io.NopCloser(bytes.NewReader(b))
-		r.ContentLength = int64(len(b))
-		r.Header.Set("Content-Length", strconv.Itoa(len(b)))
-		r.Header.Set("Content-Type", "application/json")
-		logf("bodyfill: 空 body 已补 {}")
-	}
-	// 请求体里的 location 若是字符串，2.2.7 起上游会回 400 Expected Location.PublicRef。
-	// 这里只把字符串转成 {"directory": ...}，不校验目录、不拦截、不改变取值。
-	if r.Method == "POST" && r.ContentLength > 0 && r.ContentLength < (1<<20) {
-		b, _ := io.ReadAll(r.Body)
-		r.Body.Close()
-		if nb, ok := normalizeLocationBody(b); ok {
-			r.Body = io.NopCloser(bytes.NewReader(nb))
-			r.ContentLength = int64(len(nb))
-			r.Header.Set("Content-Length", strconv.Itoa(len(nb)))
-			logf("locfix: location 字符串已转为对象 (%d -> %d B)", len(b), len(nb))
+		if len(b) > 1<<20 {
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(b), r.Body), r.Body}
 		} else {
+			r.Body.Close()
+			if len(bytes.TrimSpace(b)) == 0 && (p == "/api/session" || strings.HasSuffix(p, "/prompt") ||
+				strings.HasSuffix(p, "/prompt_async") || strings.HasSuffix(p, "/model") || strings.HasSuffix(p, "/agent")) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":"empty session request"}`)
+				return
+			}
+			if r.Header.Get("Content-Encoding") == "" {
+				if nb, ok := normalizeLocationBody(b); ok {
+					b = nb
+				}
+				if p == "/api/session" {
+					var payload struct{ ID string }
+					if json.Unmarshal(b, &payload) == nil && validSessionID.MatchString(payload.ID) {
+						r = r.WithContext(context.WithValue(r.Context(), createID{}, payload.ID))
+					}
+				}
+			}
 			r.Body = io.NopCloser(bytes.NewReader(b))
+			r.ContentLength = int64(len(b))
+			r.TransferEncoding = nil
+			r.Header.Set("Content-Length", strconv.Itoa(len(b)))
 		}
 	}
 	// 补丁脚本与 SW 走内部路由，两种入口（socket / TCP）都命中
@@ -1701,7 +1641,7 @@ func gwPairToken() string {
 	_ = json.NewDecoder(io.LimitReader(rs.Body, 4096)).Decode(&pr)
 	rs.Body.Close()
 	if rs.StatusCode != 200 || pr.Code == "" {
-		logf("pair: /api/pair -> %d code=%q", rs.StatusCode, pr.Code)
+		logf("pair: /api/pair -> %d", rs.StatusCode)
 		return pairTok.val
 	}
 	// 2) GET /auth/connect/<code>（Accept: application/json 才返回 token）

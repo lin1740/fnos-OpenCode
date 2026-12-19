@@ -1,5 +1,5 @@
 appname                    = opencode
-version                    = 2.6.1
+version                    = 2.6.4
 display_name               = OpenCode
 desc                       = 开源 AI 编程智能体：在浏览器中让 AI 阅读代码、修改文件、执行命令、跑测试，支持 Claude/GPT/Gemini/DeepSeek 及本地 Ollama 等 75+ 模型服务商。首次使用需在应用内配置 API Key 或本地模型地址；项目文件位于 应用文件/opencode/projects（管理员可在 文件管理→设备全部文件 查看）。有问题需要反馈或者其他需要的，请访问发布者官方网站：<a href="https://www.lin1740.de5.net/">https://www.lin1740.de5.net/</a>
 platform                   = all
@@ -15,4 +15,4 @@ service_port               = 4096
 checkport                  = false
 # 应用版本号跟随上游官方 Release（三段式 x.y.z）；如需因打包自身问题重发而上游未发新版，用 x.y.z-n 形式（如 1.19.3-1）
 # checksum 由打包脚本回填
-changelog                  = 1. 同步了上游官方最新版本。 2. 删除了应用内与官方不一致的提示界面，界面与官方保持一致。 3. 修复了手机端首次进入加载慢的问题。 4. 修复了手机端提示等待连接、消息发不出去及打开失效会话卡住的问题。 5. 优化了手机端再次打开时的加载速度。
+changelog                  = 1. 同步了上游官方最新版本。<br>2. 增加了 Safari、iOS 与 Firefox 等浏览器的网页端支持。<br>3. 优化了网页端首次启动、页面切换与事件连接的加载速度。<br>4. 修复了网页端草稿丢失、终端输入与路径处理等问题。<br>5. 优化了会话侧栏与统一模型选择器。

@@ -115,26 +115,12 @@ const RUNTIME_SHIM = `(function(){
       if(_rune) history.replaceState(null,"","/");
       else if(window.__gwApi)window.__gwApi.rune=1;
     }catch(e){}
-    // Rune 前端启动时先尝试 WebAssembly.compileStreaming 编译 27MB 主 wasm。
-    // 部分 WebView / 代理组合下流式编译会在下载完成后才失败，boot.js 随即把整个 wasm
-    // 重新下载一遍再编译（手机外网中转下等于多等一倍时间）。这里换成 API 等价的
-    // 「读取字节再编译」实现：同一份 Response 只下载一次，任何浏览器都走这条路。
-    try{
-      if(document.querySelector('meta[name="x-gw-rune"]') && typeof WebAssembly==="object" && typeof WebAssembly.compileStreaming==="function"){
-        var _cs=function(src){
-          return Promise.resolve(src).then(function(r){
-            if(!r||typeof r.arrayBuffer!=="function")throw new TypeError("compileStreaming: invalid response");
-            return r.arrayBuffer();
-          }).then(function(b){ return WebAssembly.compile(b); });
-        };
-        try{ Object.defineProperty(WebAssembly,"compileStreaming",{value:_cs,writable:true,configurable:true}); }
-        catch(e1){ try{ WebAssembly.compileStreaming=_cs; }catch(e2){} }
-      }
-    }catch(e){}
+    // 保留原生流式编译，使下载与编译重叠。只在手机端限制预热 worker。
+    var mobile=/android|iphone|ipad|harmony|arkweb|mobile/i.test(navigator.userAgent||"");
     // 关闭 wasm 预热 worker：boot.js 在 hasJspi && userAgentData && deviceMemory>=4 && cores>=4 时
     // 会另起最多 3 个 worker，各自再下载一份 27MB wasm 编译；手机/外网中转下只会更慢。
     try{
-      Object.defineProperty(navigator,"deviceMemory",{get:function(){return 2;},configurable:true});
+      if(mobile)Object.defineProperty(navigator,"deviceMemory",{get:function(){return 2;},configurable:true});
     }catch(e5){ try{ navigator.deviceMemory=2; }catch(e6){} }
     // 2.6.0 Rune/WASM 客户端：读地址栏 #token= / ?auth_token= 完成配对。
     // 刚才 replaceState 会把原参数清掉，这里把网关预取的令牌补回 hash，前端启动时消费。
@@ -181,9 +167,9 @@ const RUNTIME_SHIM = `(function(){
           }catch(e3){}
           var _ctrl=new AbortController();
           var _e={auth:_auth,controller:_ctrl,promise:null,done:undefined};
-          _e.promise=fetch(_iu,{headers:{Authorization:_auth},credentials:"omit",cache:"no-store",redirect:"manual",signal:_ctrl.signal}).then(function(r){
+          _e.promise=fetch(_iu,{headers:{Authorization:_auth},credentials:"include",cache:"no-store",redirect:"manual",signal:_ctrl.signal}).then(function(r){
             return r.arrayBuffer().then(function(ab){
-              _e.done={status:r.status,headers:Array.prototype.slice.call(r.headers),body:new Uint8Array(ab),type:r.type||"default",redirected:!!r.redirected,exceeded:false,limit:64<<20,length:ab.byteLength};
+              _e.done={status:r.status,headers:Array.from(r.headers),body:new Uint8Array(ab),type:r.type||"default",redirected:!!r.redirected,exceeded:false,limit:64<<20,length:ab.byteLength};
               return _e.done;
             });
           });
@@ -219,140 +205,67 @@ const RUNTIME_SHIM = `(function(){
       }catch(e){return u;}
     }
     window.__gwFix=fix;
-    // 首屏资源并行预取：主 wasm 下载/编译期间，先把随后必用的插件包、分块 wasm、拼写词库
-    // 并行取回内存；前端真正请求时直接命中，省去外网中转下逐个串行的 RTT。
-    var _pre={}, _nf=window.fetch;
-    var _PFX=[
-      "plugins/btw.psbcpack","plugins/context.psbcpack","plugins/details.psbcpack",
-      "plugins/file.psbcpack","plugins/goal.psbcpack","plugins/media.psbcpack",
-      "plugins/review.psbcpack","plugins/rune-ui.psbcpack","plugins/sources.psbcpack",
-      "plugins/terminal.psbcpack","plugins/usage.psbcpack","plugins/debug.psbcpack",
-      "psychoscript.9a78a097a871.wasm","shared.17125aa7a5a7.wasm",
-      "spell/en-US.aff","spell/en-US.dic","spell.wasm"
-    ];
-    function _preKey(u){
-      try{ return new URL(u,location.href).pathname; }catch(e){ return String(u||"").split("?")[0]; }
+    var nativeFetch=window.fetch.bind(window), NativeRequest=window.Request;
+    function localURL(input){
+      var raw=input instanceof NativeRequest?input.url:input;
+      var u=new URL(fix(raw),document.baseURI);
+      return u.origin===location.origin && u.pathname.indexOf(PB+"/")===0 ? u : null;
     }
-    function _prefetch(){
-      try{
-        for(var i=0;i<_PFX.length;i++){
-          (function(p){
-            var u=PB+"/"+p;
-            try{
-              _nf.call(window,u,{credentials:"include"}).then(function(r){
-                if(!r||!r.ok)return;
-                var ct=(r.headers&&r.headers.get("content-type"))||"";
-                if(ct.indexOf("text/html")>=0)return;
-                return r.arrayBuffer().then(function(b){ _pre[_preKey(u)]={buf:b,ct:ct}; });
-              }).catch(function(){});
-            }catch(e){}
-          })(_PFX[i]);
-        }
-      }catch(e){}
-    }
-    setTimeout(_prefetch,600);
-    // 事件流合并：HTTP/1.1 下浏览器对同一来源只给 6 条连接，而前端打开会话后
-    // 会同时建 5~6 条 /api/event，把连接池占满 —— 之后发消息的 POST 只能排队，
-    // 表现就是「点了发送没反应、服务端日志里连请求都没有」。
-    // 这里把同一 URL 的重复订阅合并到一条真实连接，按订阅者分流**原始字节**：
-    // 不新增事件、不改事件内容、不重放丢失事件，只把一条流分给多个消费者；
-    // 任何异常都退回普通 fetch，不影响功能。
-    var _hubs={};
-    function isEventUrl(u){ return typeof u==="string" && /\/api\/event(\?|$)/.test(u); }
-    function startHub(url){
-      var hub={url:url,subs:[],dead:false,head:"",enc:null};
-      var ctrl=null, hbT=0, hbEmpty=0;
-      try{ ctrl=new AbortController(); }catch(e){}
-      // 事件流保活：40 多 MB/外网中转下小注释块可能被缓冲，前端 45 秒收不到字节就会判定断线并
-      // 进入重连，期间发送的消息会卡在「等待连接」。这里每 2 秒在浏览器侧合成 SSE 注释帧，
-      // 直接喂给订阅流（注释帧被标准 SSE 解析忽略，不产生任何事件、不改业务数据）。
-      var HB=new Uint8Array([58,32,107,101,101,112,97,108,105,118,101,10,10]); // ": keepalive\n\n"
-      function flush(){
-        if(hub.dead)return;
-        hub.dead=true; hbEmpty=0;
-        try{ clearInterval(hbT); }catch(e){}
-        for(var i=0;i<hub.subs.length;i++){ try{ hub.subs[i].ctl.close(); }catch(e){} }
-        hub.subs.length=0;
-        if(_hubs[url]===hub)delete _hubs[url];
+    // Rune 先构造 Request 再 fetch。只在构造时补前缀，保留原始二进制、信号和请求头。
+    function PortalRequest(input,init){
+      if(!(input instanceof NativeRequest)){
+        var u=localURL(input);
+        if(u)input=u.href;
       }
-      hbT=setInterval(function(){
-        if(hub.dead){ try{ clearInterval(hbT); }catch(e){} return; }
-        if(!hub.subs.length){
-          hbEmpty++;
-          if(hbEmpty>=4){ try{ if(ctrl)ctrl.abort(); }catch(e){} flush(); }
-          return;
-        }
-        hbEmpty=0;
-        for(var i=0;i<hub.subs.length;i++){
-          try{ hub.subs[i].ctl.enqueue(HB.slice()); }catch(e){}
-        }
-      },2000);
-      try{
-        _f.call(window,url,ctrl?{signal:ctrl.signal}:undefined).then(function(res){
-          if(!res||!res.body||!res.body.getReader){ flush(); return; }
-          var reader=res.body.getReader(), dec=null;
-          try{ dec=new TextDecoder(); hub.enc=new TextEncoder(); }catch(e){}
-          (function pump(){
-            reader.read().then(function(r){
-              if(r.done){ flush(); return; }
-              var chunk=r.value;
-              if(dec&&hub.head.length<4096){
-                try{
-                  hub.head+=dec.decode(chunk,{stream:true});
-                  var cut=hub.head.lastIndexOf("\n\n");
-                  if(cut>0)hub.head=hub.head.slice(0,cut+2);
-                  if(hub.head.length>4096)hub.head=hub.head.slice(0,4096);
-                }catch(e){}
-              }
-              for(var i=0;i<hub.subs.length;i++){
-                try{ hub.subs[i].ctl.enqueue(new Uint8Array(chunk)); }catch(e){}
-              }
-              pump();
-            }).catch(function(){ flush(); });
-          })();
-        }).catch(function(){ flush(); });
-      }catch(e){ flush(); }
-      return hub;
+      return new NativeRequest(input,init);
     }
-    function sseSubscribe(url){
-      try{
-        if(typeof ReadableStream==="undefined"||typeof Response==="undefined")throw 0;
-        var hub=_hubs[url];
-        if(!hub||hub.dead){ hub=startHub(url); _hubs[url]=hub; }
-        var sub={ctl:null};
-        var stream=new ReadableStream({
-          start:function(c){
-            sub.ctl=c; hub.subs.push(sub);
-            // 后加入的订阅者补发已收到的开头（只补原样的握手帧，切在完整帧边界）
-            if(hub.head&&hub.enc){ try{ c.enqueue(hub.enc.encode(hub.head)); }catch(e){} }
-          },
-          cancel:function(){ var i=hub.subs.indexOf(sub); if(i>=0)hub.subs.splice(i,1); }
-        });
-        return Promise.resolve(new Response(stream,{
-          status:200,
-          headers:{"Content-Type":"text/event-stream","Cache-Control":"no-cache","X-Accel-Buffering":"no"}
-        }));
-      }catch(e){ return null; }
+    PortalRequest.prototype=NativeRequest.prototype;
+    window.Request=PortalRequest;
+
+    // 每个真实连接的 stream ID 唯一。提前打开一条，只有同一认证的首个订阅能接管。
+    // 不合成成功响应、不重放旧事件。后续由 Rune 原生处理取消、重连与恢复同步。
+    var warm=null, eventURL=location.origin+PB+"/api/event";
+    function discardWarm(){
+      if(!warm)return;
+      var w=warm; warm=null; clearTimeout(w.timer); w.ctrl.abort();
     }
-    // 前端 SDK 用 new Request(e,t) 构造请求，随后还会 new Request(旧Request,{signal})。
-    // 在构造阶段就把字符串 URL 补成门户前缀，后续重建出来的 URL 天然带前缀，
-    // fetch 就不必再重建 Request——手机 WebView 上最容易在这一步丢 body 或直接失败。
-    try{
-      var _R=window.Request;
-      if(_R){
-        var NR=function(input,init){
-          try{ if(typeof input==="string")input=fix(input); }catch(e){}
-          return new _R(input,init);
-        };
-        NR.prototype=_R.prototype;
-        window.Request=NR;
-      }
-    }catch(e){}
+    function warmEvents(){
+      if(warm||!mobile||!_tk||!window.AbortController||document.hidden)return;
+      var auth="Basic "+btoa("opencode:"+_tk);
+      var w=warm={ctrl:new AbortController(),auth:auth};
+      w.timer=setTimeout(discardWarm,12000);
+      w.pending=nativeFetch(eventURL,{headers:{Authorization:auth,Accept:"text/event-stream"},
+        credentials:"include",redirect:"manual",cache:"no-store",signal:w.ctrl.signal});
+      w.pending.then(function(r){
+        if(warm===w && (r.status!==200||!/^text\/event-stream\b/i.test(r.headers.get("content-type")||"")))discardWarm();
+      },function(){if(warm===w)discardWarm();});
+    }
+    window.addEventListener("pagehide",discardWarm);
+    window.addEventListener("offline",discardWarm);
+    document.addEventListener("visibilitychange",function(){if(document.hidden)discardWarm();});
+    try{warmEvents();}catch(e){discardWarm();}
+
+    // 低优先级、最多两路。预取与真实 GET 共享在途下载，保留版本参数。
+    var assets=new Map();
+    var files=["rune-ui","context","details","file","goal","media","review","sources","terminal","usage","btw","debug"]
+      .map(function(n){return "plugins/"+n+".psbcpack";});
+    function preload(){
+      if(document.hidden||!files.length)return;
+      var url=location.origin+PB+"/"+files.shift();
+      var pending=nativeFetch(url,{credentials:"include",priority:"low"}).then(function(r){
+        if(!r.ok||r.redirected||/text\/html/i.test(r.headers.get("content-type")||""))return null;
+        return r.arrayBuffer().then(function(b){return {body:b,headers:r.headers};});
+      }).catch(function(){return null;});
+      assets.set(url,pending);
+      pending.then(function(){preload();});
+    }
+    setTimeout(function(){preload();preload();},1200);
+
     // 失效会话自愈：手机端保存了上次打开的会话地址，会话被删后应用拿到 404，
     // 界面只显示标题和旧消息、输入框直接不渲染（表现为「历史上一直修不好的手机端」）。
     // 这里在会话详情请求返回 404 时清掉本地「上次路由」并回到应用首页；
     // 用 sessionStorage 做一次性保护，避免任何情况下形成重定向循环。
-    function staleSession(){
+    function staleSession(sid){
       try{
         if(sessionStorage.getItem("__gw_stale_route")==="1")return;
         sessionStorage.setItem("__gw_stale_route","1");
@@ -360,7 +273,7 @@ const RUNTIME_SHIM = `(function(){
       try{
         for(var i=localStorage.length-1;i>=0;i--){
           var k=localStorage.key(i);
-          if(k&&/last-route|last_route/i.test(k))localStorage.removeItem(k);
+          if(k&&/^opencode.*last[-_]route/i.test(k)&&(localStorage.getItem(k)||"").indexOf(sid)>=0)localStorage.removeItem(k);
         }
       }catch(e){}
       setTimeout(function(){
@@ -371,90 +284,48 @@ const RUNTIME_SHIM = `(function(){
         }catch(e){}
       },700);
     }
-    function maybeStale(u,p){
-      try{
-        if(p&&p.then){
-          p.then(null,function(e){ rep("fetchrej",((e&&e.message)||String(e)).slice(0,220)); });
-        }
-        // 会话详情请求可能带 ?location[directory]=... 查询串，这里不能以 / 或 ? 结尾锚定，
-        // 否则失效会话 404 时永远不触发自愈，界面会一直停在打不开的旧会话里。
-        if(p&&p.then&&u&&/\/api\/session\/[^/?]+(\?|$)/.test(u)){
-          return p.then(function(res){
-            try{ if(res&&res.status===404)staleSession(); }catch(e){}
-            return res;
-          });
-        }
-      }catch(e){}
-      return p;
-    }
-    window.__gwApi={};
-    var _f=window.fetch;
-    if(_f){
-      window.fetch=function(input,init){
-        try{
-          var _eu=(typeof input==="string")?fix(input):((input&&input.url)?fix(input.url):"");
-          try{
-            var _m=(_eu||"").match(/\/api\/([A-Za-z0-9_.-]+)/);
-            if(_m){var _k=_m[1];window.__gwApi[_k]=(window.__gwApi[_k]||0)+1;}
-          }catch(e){}
-          if(_eu&&isEventUrl(_eu)){ var _ss=sseSubscribe(_eu); if(_ss)return _ss; }
-          // 命中预取副本：直接用内存字节应答，不再走网络
-          try{
-            var _isGet=(typeof input==="string")?(!init||!init.method||String(init.method).toUpperCase()==="GET"):(input&&String(input.method||"GET").toUpperCase()==="GET");
-            var _pk=_eu?_preKey(_eu):"";
-            if(_isGet&&_pre[_pk]){
-              var _pc=_pre[_pk], _ph=new Headers();
-              if(_pc.ct)_ph.set("Content-Type",_pc.ct);
-              return Promise.resolve(new Response(_pc.buf.slice(0),{status:200,statusText:"OK",headers:_ph}));
-            }
-          }catch(e){}
-          // 门户(fnOS 统一网关)靠 cookie 认人；2.6.0 前端(Rune/WASM)的请求带 credentials:"omit"，
-          // 浏览器不带 cookie → fnOS 网关认不出会话 → API 被拦/跳登录页 → 应用判 Unreachable/Auth。
-          // 这里对同源请求把 credentials 强制回 "include"（等价于 2.5.x 的默认行为）。
-          if(typeof input==="string"){
-            var _i2=init;
-            if(!_i2||typeof _i2!=="object")_i2={credentials:"include"};
-            else if(_i2.credentials&&_i2.credentials!=="include"){_i2={};for(var _k in init){_i2[_k]=init[_k];}_i2.credentials="include";}
-            return maybeStale(_eu,_f.call(this,fix(input),_i2));
+    window.fetch=async function(input,init){
+      var u=localURL(input);
+      if(!u)return nativeFetch(input,init);
+      var req=new NativeRequest(input instanceof NativeRequest?input:u.href,init);
+      if(req.signal.aborted)throw req.signal.reason||new DOMException("Aborted","AbortError");
+      var options={credentials:"include"};
+      var target=req;
+      if(req.url!==u.href){
+        // 已在补丁前构造的请求也保留合并后的 init 和原始字节。
+        target=u.href;
+        ["method","headers","signal","mode","cache","redirect","referrer","referrerPolicy","integrity","keepalive"]
+          .forEach(function(k){options[k]=req[k];});
+        if(req.method!=="GET"&&req.method!=="HEAD")options.body=await req.arrayBuffer();
+      }
+      if(req.method==="GET" && u.pathname===PB+"/api/event"){
+        // 弱网下若握手在 Rune 的 2s 截止时间被取消，在其退避期预连一次。
+        var started=Date.now();
+        req.signal.addEventListener("abort",function(){
+          var elapsed=Date.now()-started;
+          if(elapsed>=1750 && elapsed<3000 && navigator.onLine!==false){
+            try{warmEvents();}catch(e){discardWarm();}
           }
-          if(input&&input.url){
-            var nu=fix(input.url);
-            if(nu===input.url){
-              var _r2=input;
-              try{ if(input.credentials!=="include"){ _r2=new window.Request(input,{credentials:"include"}); } }catch(e){}
-              return _f.call(this,_r2,init);
-            }
-            // Firefox 里 new Request(url, 旧Request) 会丢掉 POST body（cl=0），
-            // Chromium 不会。这里把 body 读成文本，再用普通 fetch 发出：
-            // URL 前缀照样补，请求体由浏览器重新序列化，避开浏览器差异。
-            var self=this, req=input, p=null;
-            try{ p=req.clone().text(); }catch(e){}
-            if(!p){
-              // 旧 WebView 可能没有 Request.clone()：退回重建，至少 URL 带前缀能到达应用，
-              // 不会被门户根路径吞掉（此时若丢 body，网关侧还有空 body 兜底）。
-              try{ return maybeStale(nu,_f.call(self,new window.Request(nu,req),init)); }catch(e2){ return maybeStale(nu,_f.call(self,req,init)); }
-            }
-            return p.then(function(txt){
-              var opt={
-                method:req.method, headers:req.headers,
-                mode:req.mode, credentials:"include",
-                cache:req.cache, redirect:req.redirect,
-                referrer:req.referrer, integrity:req.integrity,
-                keepalive:req.keepalive, signal:req.signal
-              };
-              if(req.method!=="GET"&&req.method!=="HEAD"){
-                // 某些旧 WebView 对 Request.clone().text() 会返回空串，
-                // 但原 Request 仍保留真实 body；不要把发送请求改成空 body。
-                if(txt!==""||req.method!=="POST") opt.body=txt;
-                else return maybeStale(nu,_f.call(self,new window.Request(nu,req),init));
-              }
-              return maybeStale(nu,_f.call(self,nu,opt));
-            });
-          }
-        }catch(e){}
-        return maybeStale(_eu,_f.call(this,input,init));
-      };
-    }
+        },{once:true});
+        var w=warm;
+        if(w && req.url===eventURL && req.headers.get("authorization")===w.auth &&
+            Array.from(req.headers.keys()).every(function(k){return k==="accept"||k==="authorization";})){
+          warm=null; clearTimeout(w.timer);
+          req.signal.addEventListener("abort",function(){w.ctrl.abort();},{once:true});
+          return w.pending;
+        }
+        discardWarm();
+      }
+      if(req.method==="GET" && assets.has(u.href) && !req.headers.has("range") && !req.headers.has("authorization")){
+        var pending=assets.get(u.href); assets.delete(u.href);
+        var a=await pending;
+        if(req.signal.aborted)throw new DOMException("Aborted","AbortError");
+        if(a)return new Response(a.body,{headers:a.headers});
+      }
+      var res=await nativeFetch(target,options);
+      if(res.status===404 && req.method==="GET" && /\/api\/session\/ses_[^/]+$/.test(u.pathname))staleSession(u.pathname.split("/").pop());
+      return res;
+    };
     var _o=XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open=function(m,u){try{arguments[1]=fix(u);}catch(e){}return _o.apply(this,arguments);};
     var _W=window.WebSocket;
@@ -488,13 +359,13 @@ const RUNTIME_SHIM = `(function(){
     }
     // Service Worker：上游自带 Workbox SW 注册在站点根作用域，会拦截请求并缓存页面，
     // 手机 APP 下表现为页面反复重载、事件流被拦断、一直转圈。网关已把 /sw.js 换成
-    // 不拦截、不缓存的空 SW；这里再把历史注册全部注销，立即解除旧 SW 对该页面的控制。
+    // 不拦截、不缓存的空 SW；这里再仅注销本应用历史注册，立即解除旧 SW 对该页面的控制。
     // 不在这里 reload：注销后请求立即改走网络，reload 只会让页面反复重载。
     try{
       if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations){
         navigator.serviceWorker.getRegistrations().then(function(rs){
           if(!rs||!rs.length)return;
-          for(var i=0;i<rs.length;i++){try{rs[i].unregister();}catch(e){}}
+          for(var i=0;i<rs.length;i++){try{if(new URL(rs[i].scope).pathname.indexOf(PB+'/')===0)rs[i].unregister();}catch(e){}}
         }).catch(function(){});
       }
     }catch(e){}
@@ -576,50 +447,7 @@ const RUNTIME_SHIM = `(function(){
 
 
 
-    // 预热：提前拉取服务商/智能体列表，缩短手机端首次进入的等待。
-    setTimeout(function(){
-      try{
-        fetch(fix("/provider"),{cache:"force-cache"}).catch(function(){});
-        fetch(fix("/agent"),{cache:"force-cache"}).catch(function(){});
-      }catch(e){}
-    },500);
-
-    // 清理浏览器本地残留：失效的 session id、指向不可读目录的项目路径。
-    // 这些只存在 localStorage / sessionStorage 里，服务端清不到；不清会每次打开
-    // 都带着旧状态请求，反复出现「找不到此会话」「Expected object」。
-    try{
-      setTimeout(function(){
-        var stores=[];
-        try{ if(window.localStorage)stores.push(window.localStorage); }catch(e){}
-        try{ if(window.sessionStorage)stores.push(window.sessionStorage); }catch(e){}
-        var sid=(P0.match(/ses_[A-Za-z0-9]+/)||[])[0];
-        if(sid){
-          fetch(fix("/api/session/"+sid)).then(function(r){
-            if(r.status!==404)return;
-            for(var s=0;s<stores.length;s++){
-              try{
-                for(var i=stores[s].length-1;i>=0;i--){
-                  var k=stores[s].key(i),v=stores[s].getItem(k)||"";
-                  if(k.indexOf(sid)>=0||v.indexOf(sid)>=0)stores[s].removeItem(k);
-                }
-              }catch(e){}
-            }
-          }).catch(function(){});
-        }
-        fetch(fix("/gateway/status")).then(function(r){return r.json();}).then(function(st){
-          var wd=st&&st.workdir;
-          if(!wd)return;
-          for(var s=0;s<stores.length;s++){
-            try{
-              for(var i=0;i<stores[s].length;i++){
-                var k=stores[s].key(i),v=stores[s].getItem(k)||"";
-                if(v.indexOf("/vol1/1000")>=0)stores[s].setItem(k,v.split("/vol1/1000").join(wd));
-              }
-            }catch(e){}
-          }
-        }).catch(function(){});
-      },900);
-    }catch(e){}
+    // 对旧路由仅处理实际的会话 404，避免启动时扫描并改写整个门户存储。
     // 停留在已失效的会话页（后端已无该 session）时，点发送只会得到 400。
     // 检测到提示后自动点「关闭标签页」回到列表，避免用户卡在这里。
     try{
