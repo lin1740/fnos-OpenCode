@@ -2,6 +2,8 @@
 
 [中文](README.md) | **English**
 
+> **License: MIT** — This repository (the third-party fnOS packaging scripts and Go gateway) uses the same [MIT License](LICENSE) as the upstream [OpenCode](https://github.com/anomalyco/opencode) project. You may use, copy, modify, merge, publish, distribute, sublicense and sell it freely, **provided the original copyright and permission notices are retained**; the software is provided "as is", without warranty of any kind. See [LICENSE](LICENSE) and section 5 "Open Source Notes" below.
+
 Run the open-source AI coding agent **OpenCode** on fnOS (FeiNiu NAS) with one click. Once installed it runs as a background service: open it from the fnOS desktop and let the AI read code, edit files, run commands and tests — all from the browser, no terminal required.
 
 This repository is a **third-party, unofficial packaging** of [OpenCode](https://github.com/anomalyco/opencode) (by OpenCode contributors) for fnOS. It contains the FPK packaging scripts, the Go gateway, install/upgrade/uninstall scripts and adaptation notes (source tree: `opencode_all_<version>`).
@@ -39,7 +41,7 @@ This repository is a **third-party, unofficial packaging** of [OpenCode](https:/
 
 #### 2.1.2 Known Defects
 
-1. **Mobile is the weaker link**: desktop Chrome / Edge / Firefox and mobile viewports are verified. Since 2.3.2 the gateway merges the frontend's duplicate event-stream subscriptions into a single connection — under HTTP/1.1 a browser allows only six connections per origin, and streams filling that pool make the send request queue, which looks like a dead send button. **Real-device coverage across HarmonyOS and the Android fnOS app's embedded WebView is still not exhaustive**: some models may show misaligned UI, missing controls or a silent send button — please report with phone model and OS version.
+1. **Mobile compatibility is still being improved**: desktop Chrome / Edge / Firefox and mobile viewports are verified. Since 2.6.x the gateway transport has been reworked: it no longer merges event streams nor fabricates browser-side heartbeats; it passes through the upstream's real heartbeats and appends keep-alive comments after complete frames so weak networks or proxies no longer trigger false disconnects. **Real-device coverage across HarmonyOS and the Android fnOS app's embedded WebView may still vary by model** (misaligned UI, missing controls or occasional reconnects) — please report with phone model and OS version.
 2. **Stale browser cache can reproduce old problems**: after an upgrade, if the page is still blank or spinning, disable and re-enable the app in App Center, then clear the site cache in the browser — an old Service Worker may still be in control.
 3. **Compatibility patches are coupled to the upstream page structure**: the gateway rewrites the entry prefix and injects a compatibility layer into the response stream, which depends on upstream frontend structure. **Large upstream frontend changes can cause misalignment, dead buttons or failed requests** until the package is re-adapted.
 4. **Upgrades and restarts interrupt sessions**: upgrading or toggling the app restarts the service, aborting running AI tasks. Upgrade when idle.
@@ -101,10 +103,10 @@ Requirements:
 
 ### 2.5 First-time Model Setup
 
-1. Open the app → click "+" to create a session (add a project folder first).
+1. Open the app → create a new session (on first use, confirm or add a project folder under "Select project"; the default project directory is Application files/opencode/projects).
 2. Follow the UI to pick a provider and paste your API key, or choose a custom / local endpoint such as `http://127.0.0.1:11434/v1` (Ollama).
 3. The model list comes from the upstream model catalog service (`models.dev`), so **the NAS needs outbound internet**. In a fully offline network, use a local endpoint instead.
-4. The composer row shows agent / model / reasoning-effort selectors and the "+" button. Models that expose reasoning variants are sorted first for quick switching.
+4. The composer row shows "Select agent", "Select model" and "Select model variant" controls. Models that expose reasoning variants are sorted first for quick switching.
 
 > A wrong API key will not crash the app; it only fails that session with an auth error. Fix the config and start a new session.
 
@@ -228,8 +230,8 @@ Transitive dependencies (provider SDKs, WebSocket/logging libraries, etc.) are c
 
 - Project: <https://github.com/lin1740/fnos-OpenCode>
 - Author: 键盘敲粥香 (lin1740)
-- License: [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)
-  > Apache License 2.0 permits free use, copying, modification, merging, publishing, distribution, sublicensing and sale, provided copyright notices, a copy of the license and any NOTICE file are retained and modifications are stated. The software is provided "as is", without warranty of any kind. The license includes an express patent grant.
+- License: [MIT License](LICENSE) (same as upstream OpenCode)
+  > The MIT License permits free use, copying, modification, merging, publishing, distribution, sublicensing and sale, provided the original copyright and permission notices are retained. The software is provided "as is", without warranty of any kind.
 - Contents: FPK manifest, install / upgrade / uninstall scripts, install wizard, Go gateway (unified gateway integration, path-prefix rewriting, static asset proxying, browser-compat patch injection, service supervision and self-healing), diagnostics and operational scripts — all developed by this project for fnOS adaptation.
 - Note: the upstream binaries are **not modified**. The gateway only rewrites the entry prefix and injects a small compatibility layer in the response stream (e.g. pointing absolute asset paths back to the gateway prefix, clearing legacy Service Workers, adding a few polyfills needed by mobile browsers). The upstream UI and functional logic stay intact.
 
@@ -244,7 +246,7 @@ Transitive dependencies (provider SDKs, WebSocket/logging libraries, etc.) are c
 5. Third-party components (OpenCode itself, provider SDKs) are maintained by their authors; their functionality, stability, security and compliance are outside this project's control, and upstream updates may change behavior.
 6. This application does not actively collect personal data; runtime data stays on your device. Note that when using AI features, your input and project code are sent to the model provider you configured, subject to that provider's privacy policy.
 7. **Model costs**: fees for third-party model services are charged by the providers and are unrelated to fnOS official, the upstream team or this packager.
-8. **Commercial use**: this application is Apache-2.0 licensed and may be used commercially; however, before any commercial deployment (offering AI coding as a service, preinstalling and selling, etc.), verify the commercial terms of the model providers you connect.
+8. **Commercial use**: this application is MIT licensed and may be used commercially; however, before any commercial deployment (offering AI coding as a service, preinstalling and selling, etc.), verify the commercial terms of the model providers you connect.
 
 ### 5.4 Other Notes
 
@@ -253,7 +255,7 @@ Transitive dependencies (provider SDKs, WebSocket/logging libraries, etc.) are c
 3. **Upstream changes**: upstream may change features, APIs or licensing at any time. This project will try to keep up but is not responsible for incompatibilities or licensing changes caused by upstream; refer to the upstream announcements.
 4. **Component integrity**: upstream binaries come from official release channels and are not modified. If you replace or modify them yourself, you are responsible for any malfunction or compliance issue.
 5. **Omissions and corrections**: upstream dependencies are complex; some transitive dependency license information or links may be incomplete or inaccurate. If you spot a missing project, a wrong license or a broken link, please tell us via the feedback channels in section 4 and we will correct it.
-6. **Source availability**: the packaging scripts and configuration are released under Apache License 2.0 and published in this repository as the current version directory (`opencode_all_<version>`). Only the latest source is kept: when a new version is published, the previous version directory is removed. For older versions, refer to the corresponding release notes.
+6. **Source availability**: the packaging scripts and configuration are released under MIT License and published in this repository as the current version directory (`opencode_all_<version>`). Only the latest source is kept: when a new version is published, the previous version directory is removed. For older versions, refer to the corresponding release notes.
 
 ---
 
