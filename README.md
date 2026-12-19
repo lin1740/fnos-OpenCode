@@ -1,4 +1,4 @@
-# OpenCode（fnOS）— OpenCode for fnOS
+# OpenCode（fnOS）
 
 **中文** | [English](README.en.md)
 
