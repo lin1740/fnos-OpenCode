@@ -78,7 +78,7 @@ This repository is a **third-party, unofficial packaging** of [OpenCode](https:/
 **Upstream project: <https://github.com/anomalyco/opencode>**
 Upstream releases (version source): <https://github.com/anomalyco/opencode/releases>
 
-Publisher website: <https://www.lin1740.de5.net/>
+Publisher website: <https://www.lin1740.com/>
 
 > The app opens the upstream Web UI, with the same features as upstream. The only differences are the access path (via the fnOS unified gateway) and a few browser-compatibility patches.
 
@@ -185,7 +185,7 @@ For access from outside, use fnOS official remote access / reverse tunneling, or
 
 ## 3. Supporting the Publisher
 
-If you find this software useful, you can support the publisher via the official website: <https://www.lin1740.de5.net/> — click "赞赏支持一下" (support) and scan the code. Any amount helps, and not donating is completely fine. Please put "赞赏" (tip) in the payment note, thank you.
+If you find this software useful, you can support the publisher via the official website: <https://www.lin1740.com/> — click "赞赏支持一下" (support) and scan the code. Any amount helps, and not donating is completely fine. Please put "赞赏" (tip) in the payment note, thank you.
 
 A star on the project also helps.
 
@@ -199,7 +199,7 @@ A star on the project also helps.
 
 > The first two channels are for this application (FPK packaging, install/upgrade, gateway, access) and will get a reply. The third is for the upstream program and Web UI, handled by the upstream team.
 >
-> If you are not satisfied with how an issue was handled, or want to contribute: fork this repository, build with the official fnOS packaging tutorial, and submit through the first two channels. After auditing your code, the publisher may invite you to become a contributor. Thanks also to everyone who reports problems, gives suggestions or otherwise helps. See <https://www.lin1740.de5.net/>.
+> If you are not satisfied with how an issue was handled, or want to contribute: fork this repository, build with the official fnOS packaging tutorial, and submit through the first two channels. After auditing your code, the publisher may invite you to become a contributor. Thanks also to everyone who reports problems, gives suggestions or otherwise helps. See <https://www.lin1740.com/>.
 
 When reporting, please include: fnOS version, architecture (x86_64 / ARM64), app version, logs from the application data directory (`TRIM_PKGVAR`, default `/vol1/@appdata/opencode`: `install.log` / `main.log` / `gateway.log` / `serve.log`), and screenshots or a screen recording of the problem.
 
