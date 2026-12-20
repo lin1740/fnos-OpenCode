@@ -89,7 +89,7 @@ Publisher website: <https://www.lin1740.com/>
 
 Requirements:
 
-1. fnOS ≥ 1.1.8 (`os_min_version`); architecture must be x86_64 or aarch64 (ARM64). Other architectures are rejected by the pre-install check.
+1. fnOS ≥ 1.1.3100 (`os_min_version`, the minimum required when using the fnOS unified gateway); architecture must be x86_64 or aarch64 (ARM64). Other architectures are rejected by the pre-install check.
 2. RAM ≥ 1GB (enforced by the pre-install check); 2GB+ recommended for AI sessions and indexing.
 3. Package size ~**297MB**; installed program files ~**551MB** (both architectures are included). Project files depend on what you put in.
 4. Installation is fully offline — no image pulls, no dependency downloads. Usually **20–60 seconds**.
