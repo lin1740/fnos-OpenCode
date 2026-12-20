@@ -1,6 +1,9 @@
 package main
 
-import "sync/atomic"
+import (
+	"bytes"
+	"sync/atomic"
+)
 
 // 浏览器补丁：把"不理解 /app/opencode 前缀"的 Web 应用适配到飞牛门户路径下。
 // 覆盖 fetch / XHR / WebSocket / Worker / EventSource 的路径改写。
@@ -62,6 +65,28 @@ const RUNTIME_SHIM = `(function(){
     })();
 
     var PB="/app/opencode";
+    // 电脑端隐藏了「智能体(Build)」选择器：Rune 设置 stored 在 localStorage 里沿用旧的
+    // showCustomAgents/showAgentPicker=false（桌面非触屏只在设置项为真时显示该选择器）。
+    // 这里在应用启动前把该开关恢复为显示（等价于 设置→通用 里重新勾选），不改其它设置。
+    try{
+      var fixV3=function(raw){
+        try{
+          var o=JSON.parse(raw);
+          if(!o||typeof o!=="object")return null;
+          if(!o.general||typeof o.general!=="object")o.general={};
+          if(o.general.showCustomAgents!==true){ o.general.showCustomAgents=true; return JSON.stringify(o); }
+        }catch(e){}
+        return null;
+      };
+      var _sv3=localStorage.getItem("opencode.global.dat:settings.v3"), _nv3=_sv3&&fixV3(_sv3);
+      if(_nv3)localStorage.setItem("opencode.global.dat:settings.v3",_nv3);
+      var _sb3=localStorage.getItem("settings.v3"), _nb3=_sb3&&fixV3(_sb3);
+      if(_nb3)localStorage.setItem("settings.v3",_nb3);
+      var _sr=localStorage.getItem("opencode.global.dat:rune.settings");
+      if(_sr){
+        try{ var _pr=JSON.parse(_sr); if(_pr&&typeof _pr==="object"&&_pr.showAgentPicker===false){ _pr.showAgentPicker=true; localStorage.setItem("opencode.global.dat:rune.settings",JSON.stringify(_pr)); } }catch(e){}
+      }
+    }catch(e){}
     // 诊断信标：手机端白屏时把现场（脚本错误 / 首屏渲染状态）回传给网关写日志。
     // 只在出错或 7 秒后各发一次，正常使用只多一个极小请求，不影响功能与安全。
     (function(){
@@ -261,28 +286,66 @@ const RUNTIME_SHIM = `(function(){
     }
     setTimeout(function(){preload();preload();},1200);
 
-    // 失效会话自愈：手机端保存了上次打开的会话地址，会话被删后应用拿到 404，
-    // 界面只显示标题和旧消息、输入框直接不渲染（表现为「历史上一直修不好的手机端」）。
-    // 这里在会话详情请求返回 404 时清掉本地「上次路由」并回到应用首页；
-    // 用 sessionStorage 做一次性保护，避免任何情况下形成重定向循环。
-    function staleSession(sid){
+    // 失效会话自愈：手机端/本地持久化的标签页仍指向服务器已删除的会话时，应用拿到 404，
+    // 界面停在「无法加载会话」且输入框不可用，用户只能重新建会话才能恢复。
+    // 这里清掉 localStorage/sessionStorage 中所有引用该会话 ID 的持久化记录（tabs / tabs.info /
+    // tabs.recent / lastActiveUrl / tabs.live / rune.launch.* 等），详情请求 404 时回首页重新加载。
+    function pruneSessionRefs(sid){
       try{
-        if(sessionStorage.getItem("__gw_stale_route")==="1")return;
-        sessionStorage.setItem("__gw_stale_route","1");
-      }catch(e){}
-      try{
+        if(!sid)return;
         for(var i=localStorage.length-1;i>=0;i--){
           var k=localStorage.key(i);
-          if(k&&/^opencode.*last[-_]route/i.test(k)&&(localStorage.getItem(k)||"").indexOf(sid)>=0)localStorage.removeItem(k);
+          if(!k||(k.indexOf("opencode.")!==0&&k.indexOf("rune.")!==0))continue;
+          var v=localStorage.getItem(k)||"";
+          if(v.indexOf(sid)<0)continue;
+          var handled=false;
+          if(/:tabs$/.test(k)){
+            try{
+              var a=JSON.parse(v);
+              if(Array.isArray(a)){
+                var b=a.filter(function(t){try{return JSON.stringify(t||"").indexOf(sid)<0;}catch(e){return true;}});
+                if(b.length)localStorage.setItem(k,JSON.stringify(b)); else localStorage.removeItem(k);
+                handled=true;
+              }
+            }catch(e){}
+          }else if(/:tabs\.info$/.test(k)){
+            try{
+              var o=JSON.parse(v);
+              if(o&&typeof o==="object"){
+                var ch=false,kk;
+                for(kk in o){ if(kk.indexOf(sid)>=0){ delete o[kk]; ch=true; } }
+                if(ch){ if(Object.keys(o).length)localStorage.setItem(k,JSON.stringify(o)); else localStorage.removeItem(k); }
+                handled=true;
+              }
+            }catch(e){}
+          }else if(/:tabs\.recent$/.test(k)||/:lastActiveUrl$/.test(k)){
+            localStorage.removeItem(k); handled=true;
+          }
+          if(!handled)localStorage.removeItem(k);
         }
+        for(var j=sessionStorage.length-1;j>=0;j--){
+          var sk=sessionStorage.key(j);
+          if(sk&&sk.indexOf("opencode")>=0&&(sessionStorage.getItem(sk)||"").indexOf(sid)>=0)sessionStorage.removeItem(sk);
+        }
+      }catch(e){}
+    }
+    function staleSession(sid,reload){
+      pruneSessionRefs(sid);
+      if(!reload)return;
+      var now=Date.now();
+      try{
+        var last=+(sessionStorage.getItem("__gw_stale_reload_at")||0);
+        if(now-last<8000)return;
+        sessionStorage.setItem("__gw_stale_reload_at",String(now));
       }catch(e){}
       setTimeout(function(){
         try{
-          // Rune 前端不把会话 id 放进 location.pathname，这里不再按路径判断：
-          // 只要上次路由指向已失效的会话，就直接回到应用首页（首页会重新拉会话列表）。
-          if(location.pathname !== PB+"/" && location.pathname !== PB) location.href=PB+"/";
+          var home=PB+"/";
+          var pn=(location.pathname||"").replace(/\/+$/,"");
+          var isHome=(pn===PB||pn==="/"||pn==="");
+          if(isHome)location.reload(); else location.href=home;
         }catch(e){}
-      },700);
+      },350);
     }
     window.fetch=async function(input,init){
       var u=localURL(input);
@@ -323,7 +386,10 @@ const RUNTIME_SHIM = `(function(){
         if(a)return new Response(a.body,{headers:a.headers});
       }
       var res=await nativeFetch(target,options);
-      if(res.status===404 && req.method==="GET" && /\/api\/session\/ses_[^/]+$/.test(u.pathname))staleSession(u.pathname.split("/").pop());
+      if(res.status===404 && req.method==="GET"){
+        var _m404=/\/api\/session\/(ses_[^/]+)(?:\/|$)/.exec(u.pathname);
+        if(_m404)staleSession(_m404[1], u.pathname===PB+"/api/session/"+_m404[1]);
+      }
       return res;
     };
     var _o=XMLHttpRequest.prototype.open;
@@ -485,6 +551,14 @@ func tokenTag() []byte {
 }
 
 func injectShim(body []byte) []byte {
+	// 预加载同源 fetch（wasm、字体）带 crossorigin（匿名）而页面补丁的 fetch 统一为
+	// credentials:include，凭据模式不一致会让浏览器丢弃已预加载的下载结果再请求一遍；
+	// 主 wasm 10MB+ 在外网中转下等于多等一整份。改成 use-credentials 与 fetch 对齐，只下一次。
+	body = bytes.ReplaceAll(body, []byte(`as="fetch" crossorigin>`), []byte(`as="fetch" crossorigin="use-credentials">`))
+	body = bytes.ReplaceAll(body, []byte(`as="fetch" crossorigin="">`), []byte(`as="fetch" crossorigin="use-credentials">`))
+	body = bytes.ReplaceAll(body, []byte(`as="fetch" crossorigin="anonymous">`), []byte(`as="fetch" crossorigin="use-credentials">`))
+	body = bytes.ReplaceAll(body, []byte(`type="application/wasm" crossorigin>`), []byte(`type="application/wasm" crossorigin="use-credentials">`))
+	body = bytes.ReplaceAll(body, []byte(`type="application/wasm" crossorigin="anonymous">`), []byte(`type="application/wasm" crossorigin="use-credentials">`))
 	body = rewriteAbsPaths(body, []byte(`="/`), []byte(`="`+PREFIX+`/`))
 	body = rewriteAbsPaths(body, []byte(`url(/`), []byte(`url(`+PREFIX+`/`))
 	for _, p := range STR_PATHS {

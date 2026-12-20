@@ -88,6 +88,15 @@ func envOr(k, d string) string {
 }
 func vfile(name string) string { return filepath.Join(VAR_DIR, name) }
 
+// clipLog 截断请求体用于错误日志，避免把超长内容写进日志。
+func clipLog(b []byte, n int) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}
+
 func logf(format string, a ...interface{}) {
 	f, err := os.OpenFile(LOG_FILE, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
@@ -459,6 +468,7 @@ func indexByte(b []byte, c byte) int {
 // 返回相同的 {data: session}。写入后响应失败时，用同一认证读回，不重放 POST。
 type sessionTransport struct{ base http.RoundTripper }
 type createID struct{}
+type reqBodyMark struct{}
 
 func (t sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
@@ -550,7 +560,21 @@ func newProxy() *httputil.ReverseProxy {
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
 		if resp.Request != nil && strings.HasPrefix(resp.Request.URL.Path, "/api/") && resp.StatusCode >= 400 {
-			logf("upstream-err %d %s %s", resp.StatusCode, resp.Request.Method, resp.Request.URL.Path)
+			p := resp.Request.URL.Path
+			extra := ""
+			if !strings.Contains(p, "client-mcp") {
+				head, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+				resp.Body = struct {
+					io.Reader
+					io.Closer
+				}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
+				extra = " resp=" + strconv.Quote(strings.TrimSpace(string(head)))
+			}
+			reqb := ""
+			if v, ok := resp.Request.Context().Value(reqBodyMark{}).(string); ok && v != "" {
+				reqb = " req=" + strconv.Quote(v)
+			}
+			logf("upstream-err %d %s %s%s%s", resp.StatusCode, resp.Request.Method, p, reqb, extra)
 			return nil
 		}
 		// 1) 站内 3xx 跳转补前缀（对齐 androidemu 的 rewriteLocation）
@@ -1209,10 +1233,12 @@ func proxyRoute(rp *httputil.ReverseProxy, w http.ResponseWriter, r *http.Reques
 					b = nb
 				}
 				if p == "/api/session" {
+					ctx := context.WithValue(r.Context(), reqBodyMark{}, clipLog(b, 500))
 					var payload struct{ ID string }
 					if json.Unmarshal(b, &payload) == nil && validSessionID.MatchString(payload.ID) {
-						r = r.WithContext(context.WithValue(r.Context(), createID{}, payload.ID))
+						ctx = context.WithValue(ctx, createID{}, payload.ID)
 					}
+					r = r.WithContext(ctx)
 				}
 			}
 			r.Body = io.NopCloser(bytes.NewReader(b))
