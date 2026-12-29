@@ -39,7 +39,7 @@ import (
 	"time"
 )
 
-const VERSION = "2.6.7"
+const VERSION = "2.7.0"
 
 var (
 	APP_DEST  = envOr("TRIM_APPDEST", "/var/apps/opencode/target")
